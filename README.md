@@ -77,7 +77,11 @@ go build -o shoo ./cmd/shoo
 
 `setup` asks a few questions first (arrow keys + Enter):
 
-- block ads on other websites: off, balanced, strict (default) or max
+- block YouTube ads (default yes). This can be buggy: sometimes a video won't load or an
+  ad still plays. After a while YouTube may also notice and stop you from watching videos
+  until you turn it off. Turning it off is the same as `shoo allow youtube.com`.
+- block ads on other websites: off, balanced, strict (default) or max (at least one of
+  these two must be on)
 - start automatically at login (default yes; otherwise `shoo start` when you want it)
 - a summary of the two password prompts, and whether to continue
 

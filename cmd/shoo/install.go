@@ -111,6 +111,9 @@ func setup(dir, addr, pacURL string, yes bool) error {
 	if err := saveSettings(dir, s); err != nil {
 		return err
 	}
+	if err := sites.SetYouTube(dir, s.YouTube); err != nil {
+		return err
+	}
 
 	n := 0
 	step := func(msg string) { n++; fmt.Printf("\n[%d/5] %s\n", n, msg) }

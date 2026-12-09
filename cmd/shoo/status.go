@@ -64,7 +64,7 @@ func status(dir, addr, pacURL string) {
 	}
 
 	if off, _ := sites.YouTubeOff(dir); off {
-		fmt.Printf("YouTube:\n  ad blocking off (YouTube is in %s; delete that line to turn it back on)\n", filepath.Join(dir, sites.AllowFile))
+		fmt.Println("YouTube:\n  ad blocking off (turn it back on with `shoo setup`)")
 	}
 
 	fmt.Println("Other websites:")

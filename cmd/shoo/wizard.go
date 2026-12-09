@@ -19,8 +19,12 @@ const settingsFile = "settings.json"
 
 // Settings are the choices made in `shoo setup`.
 type Settings struct {
+	// YouTube blocks YouTube ads. It isn't saved here: off is a YouTube
+	// domain in the allow file (sites.SetYouTube), like `shoo allow
+	// youtube.com`.
+	YouTube bool `json:"-"`
 	// Sites is the ad-domain level for other websites: "off" or a key of
-	// sites.Levels. YouTube ads are always blocked.
+	// sites.Levels.
 	Sites string `json:"sites"`
 	// StartAtLogin runs shoo in the background after login. When false,
 	// it runs until logout and is started again with `shoo start`.
@@ -29,13 +33,24 @@ type Settings struct {
 
 const sitesOff = "off"
 
+var errNothingOn = errors.New("YouTube and other websites are both off, so shoo would do nothing. Turn one of them on, or remove shoo with `shoo uninstall`")
+
+// youtubeWarning is shown with the YouTube question.
+const youtubeWarning = `This can be buggy: sometimes a video won't load, or an ad still plays.
+After a while YouTube may notice the ad blocking and stop you from watching
+videos until you turn it off.
+You can change this later by running ` + "`shoo setup`" + ` again.`
+
 // loadSettings returns the saved settings, or defaults that match an
 // existing install (its list level) when nothing is saved yet.
 func loadSettings(dir string) Settings {
-	s := Settings{Sites: sites.DefaultLevel, StartAtLogin: true}
+	off, _ := sites.YouTubeOff(dir)
+	s := Settings{YouTube: !off, Sites: sites.DefaultLevel, StartAtLogin: true}
 	if b, err := os.ReadFile(filepath.Join(dir, settingsFile)); err == nil {
-		var saved Settings
-		if json.Unmarshal(b, &saved) == nil && saved.valid() == nil {
+		saved := Settings{YouTube: s.YouTube}
+		// Both off (YouTube turned off later with `shoo allow`) is kept,
+		// so setup says so instead of turning other websites on.
+		if err := json.Unmarshal(b, &saved); err == nil && saved.validLevel() == nil {
 			return saved
 		}
 	}
@@ -45,9 +60,19 @@ func loadSettings(dir string) Settings {
 	return s
 }
 
-func (s Settings) valid() error {
+func (s Settings) validLevel() error {
 	if _, ok := sites.Levels[s.Sites]; !ok && s.Sites != sitesOff {
 		return fmt.Errorf("unknown level %q", s.Sites)
+	}
+	return nil
+}
+
+func (s Settings) valid() error {
+	if err := s.validLevel(); err != nil {
+		return err
+	}
+	if !s.YouTube && s.Sites == sitesOff {
+		return errNothingOn
 	}
 	return nil
 }
@@ -81,16 +106,27 @@ func askSettings(cur Settings, trusted bool) (s Settings, ok bool, err error) {
 
 	form := huh.NewForm(
 		huh.NewGroup(
+			huh.NewConfirm().
+				Title("Block YouTube ads too?").
+				Description(youtubeWarning).
+				Affirmative("Yes").
+				Negative("No").
+				Value(&s.YouTube),
 			huh.NewSelect[string]().
 				Title("Block ads on other websites?").
-				Description("YouTube ads are always blocked.").
 				Options(
-					huh.NewOption("Off       (YouTube only)", sitesOff),
+					huh.NewOption("Off       (no other websites)", sitesOff),
 					huh.NewOption("Balanced  (~78k ad domains, fewest broken sites)", "balanced"),
 					huh.NewOption("Strict    (~280k ad domains, recommended)", "strict"),
 					huh.NewOption("Max       (~290k, also blocks more trackers)", "max"),
 				).
-				Value(&s.Sites),
+				Value(&s.Sites).
+				Validate(func(level string) error {
+					if !s.YouTube && level == sitesOff {
+						return errors.New("YouTube is off too, so shoo would do nothing: pick a level")
+					}
+					return nil
+				}),
 			huh.NewConfirm().
 				Title("Start shoo automatically when you log in?").
 				Description("If not, start it with `shoo start` when you want it.").

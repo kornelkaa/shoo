@@ -313,6 +313,28 @@ func TestYouTubeOff(t *testing.T) {
 	}
 }
 
+func TestSetYouTube(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, AllowFile)
+	if err := SetYouTube(dir, true); err != nil {
+		t.Fatal(err) // no allow file yet: nothing to do
+	}
+	if err := SetYouTube(dir, false); err != nil {
+		t.Fatal(err)
+	}
+	if off, _ := YouTubeOff(dir); !off {
+		t.Error("still on after SetYouTube(false)")
+	}
+	os.WriteFile(path, []byte("# mine\nneeded.example\nyoutube.com\n0.0.0.0 www.youtube.com\nads.youtube.com\n"), 0o644)
+	if err := SetYouTube(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	if want := "# mine\nneeded.example\nads.youtube.com\n"; string(b) != want {
+		t.Errorf("allow.txt = %q, want %q", b, want)
+	}
+}
+
 // A website that rebinds its name to 127.0.0.1 must not read the PAC file
 // (it lists the user's own never-decrypt sites) or the stats.
 func TestHandlerOnlyAnswersLocalNames(t *testing.T) {

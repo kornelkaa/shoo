@@ -132,6 +132,7 @@ shoo stats                       # charts: blocked today, last 24 hours, 30 days
 shoo setup                       # change your choices
 shoo start / shoo stop           # start or stop the background service
 shoo allow example.com           # a site broke: never block it
+shoo allow youtube.com           # turn off YouTube ad blocking (YouTube shows ads again)
 shoo skip example.com            # a site or app broke: never decrypt it
 shoo block ads.example.com       # block something extra
 shoo update-lists -level balanced   # fewer blocked domains if sites break (strict = default, max = most)

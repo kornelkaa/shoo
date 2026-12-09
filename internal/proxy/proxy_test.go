@@ -180,3 +180,34 @@ func TestPACFile(t *testing.T) {
 		t.Error("video stream must not be proxied")
 	}
 }
+
+// `shoo allow youtube.com` turns YouTube ad blocking off: YouTube is then
+// tunneled untouched, but a blocked ad host under it still isn't.
+func TestYouTubeOffTunnels(t *testing.T) {
+	dir := t.TempDir()
+	if err := certs.Generate(dir, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	ca, err := certs.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := New(ca, prune.Default, log.New(io.Discard, "", 0))
+	off := false
+	p.YouTubeOff = func() bool { return off }
+	p.Blocked = func(h string) bool { return h == "ads.youtube.com" }
+	for _, d := range []func(string) bool{nil, func(string) bool { return true }} {
+		p.Decrypt = d
+		off = false
+		if !p.shouldDecrypt("www.youtube.com") {
+			t.Errorf("Decrypt=%v: YouTube not decrypted while on", d != nil)
+		}
+		off = true
+		if p.shouldDecrypt("www.youtube.com") || p.shouldDecrypt("youtubei.googleapis.com") {
+			t.Errorf("Decrypt=%v: YouTube decrypted while off", d != nil)
+		}
+		if !p.shouldDecrypt("ads.youtube.com") {
+			t.Errorf("Decrypt=%v: blocked ad host not decrypted while off", d != nil)
+		}
+	}
+}

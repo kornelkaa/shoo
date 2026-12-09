@@ -63,6 +63,10 @@ func status(dir, addr, pacURL string) {
 		fmt.Println("  not installed (run `shoo setup`)")
 	}
 
+	if off, _ := sites.YouTubeOff(dir); off {
+		fmt.Printf("YouTube:\n  ad blocking off (YouTube is in %s; delete that line to turn it back on)\n", filepath.Join(dir, sites.AllowFile))
+	}
+
 	fmt.Println("Other websites:")
 	if set.Sites == sitesOff {
 		fmt.Println("  off (YouTube only; change with `shoo setup`)")

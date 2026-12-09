@@ -59,6 +59,27 @@ func IsYouTube(host string) bool {
 	return inSuffixSet(toSet(protected), host) && !inSuffixSet(youtubeAds, host)
 }
 
+// YouTubeOff reports whether the user turned off YouTube ad blocking by
+// allowing a YouTube domain (`shoo allow youtube.com`).
+func (l *List) YouTubeOff() bool {
+	for d := range l.allowed {
+		if IsYouTube(d) {
+			return true
+		}
+	}
+	return false
+}
+
+// YouTubeOff reads the allow file in dir and reports whether it turns off
+// YouTube ad blocking (see List.YouTubeOff).
+func YouTubeOff(dir string) (bool, error) {
+	allowed, err := readDomainsFile(filepath.Join(dir, AllowFile))
+	if err != nil {
+		return false, err
+	}
+	return NewList(nil, allowed).YouTubeOff(), nil
+}
+
 // protectedHost reports whether host is one of YouTube's own hosts.
 func (l *List) protectedHost(host string) bool {
 	return inSuffixSet(l.prot, host) && !inSuffixSet(youtubeAds, host)

@@ -18,6 +18,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -54,6 +55,7 @@ Usage:
 
   shoo block DOMAIN         always block a domain on other websites
   shoo allow DOMAIN         never block a domain (if a site breaks)
+                               (allow youtube.com: turn off YouTube ad blocking)
   shoo skip DOMAIN          never decrypt a site: no ad hiding there, nothing
                                changed (if a site or app breaks)
   shoo update-lists [-level strict|balanced|max]
@@ -187,7 +189,14 @@ func addDomain(dir, cmd, arg string) error {
 		return err
 	}
 	if sites.IsYouTube(d) {
-		return fmt.Errorf("%s is part of YouTube, which is handled separately and never blocked", d)
+		if cmd != "allow" {
+			return fmt.Errorf("%s is part of YouTube, which is handled separately and never blocked", d)
+		}
+		if err := sites.AddDomain(dir, sites.AllowFile, d); err != nil {
+			return err
+		}
+		fmt.Printf("YouTube ad blocking is off: YouTube now shows ads. A running proxy picks this up within a minute; %s.\nTo turn it back on, delete the line %s from %s.\n", reopenBrief, d, filepath.Join(dir, sites.AllowFile))
+		return nil
 	}
 	file := sites.BlockFile
 	switch cmd {
@@ -218,6 +227,7 @@ func runProxy(dir, addr string, sitesOn bool) error {
 	go rec.Run(30 * time.Second)
 	saveOnExit(rec)
 	p.Pruned = func() { rec.Add(stats.YouTube, "") }
+	p.YouTubeOff = watchYouTubeOff(dir, logger)
 	// Without -sites only YouTube is decrypted (and only YouTube goes
 	// through the proxy, see proxy.PAC).
 	var handler http.Handler = p
@@ -292,6 +302,30 @@ func runProxy(dir, addr string, sitesOn bool) error {
 	}
 	logger.Printf("shoo %s listening on %s (PAC file: http://%s/proxy.pac)", version, addr, addr)
 	return srv.ListenAndServe()
+}
+
+// watchYouTubeOff returns whether `shoo allow youtube.com` turned YouTube ad
+// blocking off, rechecking the allow file when it changes.
+func watchYouTubeOff(dir string, logger *log.Logger) func() bool {
+	var off atomic.Bool
+	check := func() {
+		v, err := sites.YouTubeOff(dir)
+		if err != nil {
+			logger.Printf("reading allow list: %v", err)
+			return
+		}
+		if off.Swap(v) == v {
+			return
+		}
+		if v {
+			logger.Printf("YouTube ad blocking is off (YouTube is in %s)", sites.AllowFile)
+		} else {
+			logger.Printf("YouTube ad blocking is on again")
+		}
+	}
+	check()
+	go sites.WatchFiles(dir, 30*time.Second, check)
+	return off.Load
 }
 
 // urlKind is the stats kind of a request blocked by URL.

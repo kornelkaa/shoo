@@ -83,6 +83,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	p.YouTubeOff = list.YouTubeOff
 	h := sites.NewHandler(p, *addr, list, events)
 	h.LogBlocked = true // this debug log stays in its own private folder
 

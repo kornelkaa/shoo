@@ -294,6 +294,25 @@ func TestYouTubeNeverSkipped(t *testing.T) {
 	}
 }
 
+func TestYouTubeOff(t *testing.T) {
+	for allowed, want := range map[string]bool{
+		"":                                  false,
+		"needed.example\n":                  false,
+		"youtube.com\n":                     true,
+		"needed.example\nwww.youtube.com\n": true,
+		"ads.youtube.com\n":                 false, // an ad host, not YouTube itself
+	} {
+		dir := t.TempDir()
+		if allowed != "" {
+			os.WriteFile(filepath.Join(dir, AllowFile), []byte(allowed), 0o644)
+		}
+		got, err := YouTubeOff(dir)
+		if err != nil || got != want {
+			t.Errorf("allow.txt %q: %v, %v, want %v", allowed, got, err, want)
+		}
+	}
+}
+
 // A website that rebinds its name to 127.0.0.1 must not read the PAC file
 // (it lists the user's own never-decrypt sites) or the stats.
 func TestHandlerOnlyAnswersLocalNames(t *testing.T) {

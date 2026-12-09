@@ -195,7 +195,10 @@ func addDomain(dir, cmd, arg string) error {
 		if err := sites.AddDomain(dir, sites.AllowFile, d); err != nil {
 			return err
 		}
-		fmt.Printf("YouTube ad blocking is off: YouTube now shows ads. A running proxy picks this up within a minute; %s.\nTo turn it back on, delete the line %s from %s.\n", reopenBrief, d, filepath.Join(dir, sites.AllowFile))
+		fmt.Printf("YouTube ad blocking is off: YouTube now shows ads. A running proxy picks this up within a minute; %s.\nTo turn it back on, run `shoo setup` or delete the line %s from %s.\n", reopenBrief, d, filepath.Join(dir, sites.AllowFile))
+		if loadSettings(dir).Sites == sitesOff {
+			fmt.Println("Ad blocking on other websites is off too, so shoo now does nothing. Run `shoo setup` to turn one back on.")
+		}
 		return nil
 	}
 	file := sites.BlockFile

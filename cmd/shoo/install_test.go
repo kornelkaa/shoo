@@ -39,8 +39,28 @@ func TestSettings(t *testing.T) {
 	if s := loadSettings(dir); s.Sites != sitesOff || s.StartAtLogin {
 		t.Errorf("saved = %+v", s)
 	}
-	if (Settings{Sites: "bogus"}).valid() == nil {
+	if (Settings{YouTube: true, Sites: "bogus"}).valid() == nil {
 		t.Error("bogus level accepted")
+	}
+}
+
+// YouTube on or off comes from the allow file, and both off is refused.
+func TestSettingsYouTube(t *testing.T) {
+	dir := t.TempDir()
+	if !loadSettings(dir).YouTube {
+		t.Error("YouTube off by default")
+	}
+	saveSettings(dir, Settings{Sites: sitesOff, StartAtLogin: true})
+	sites.SetYouTube(dir, false)
+	s := loadSettings(dir)
+	if s.YouTube || s.Sites != sitesOff {
+		t.Errorf("after shoo allow youtube.com: %+v", s)
+	}
+	if s.valid() == nil {
+		t.Error("YouTube and other websites both off accepted")
+	}
+	if (Settings{YouTube: false, Sites: "strict"}).valid() != nil {
+		t.Error("YouTube off with other websites on refused")
 	}
 }
 

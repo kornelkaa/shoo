@@ -53,10 +53,7 @@ func TestAgentXML(t *testing.T) {
 }
 
 func TestAgentXMLChoices(t *testing.T) {
-	x := agentXML(`C:\shoo.exe`, "127.0.0.1:8899", `C:\l.log`, "S-1-5-21-1", Settings{Sites: sitesOff, StartAtLogin: false})
-	if !strings.Contains(x, "-sites=false") {
-		t.Error("missing -sites=false")
-	}
+	x := agentXML(`C:\shoo.exe`, "127.0.0.1:8899", `C:\l.log`, "S-1-5-21-1", Settings{Sites: "strict"})
 	if strings.Contains(x, "LogonTrigger") || strings.Contains(x, "Repetition") {
 		t.Error("shouldn't start or restart by itself")
 	}

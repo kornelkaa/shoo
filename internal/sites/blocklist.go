@@ -3,7 +3,7 @@
 // banks, Apple services, ...). It also makes the PAC file that sends
 // browsers through the proxy.
 //
-// YouTube's own domains are never blocked.
+// YouTube is left alone: never decrypted and never blocked.
 package sites
 
 import (
@@ -16,8 +16,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-
-	"shoo/internal/certs"
 )
 
 // File names inside the data directory.
@@ -37,66 +35,34 @@ func Exclusions() []string {
 	return d
 }
 
-// protected domains are never blocked, so YouTube keeps working exactly as
-// the YouTube code expects: the site, its API, video stream, and images.
-var protected = append([]string{
+// untouched is YouTube: its pages, video stream and images. It isn't in
+// exclusions.txt because a change there makes everyone replace their
+// certificate.
+var untouched = []string{
 	"youtube.com",
 	"youtube-nocookie.com",
+	"youtubei.googleapis.com",
 	"googlevideo.com",
 	"ytimg.com",
 	"ggpht.com",
-	"youtubei.googleapis.com",
-}, certs.AllowedDomains...)
-
-// youtubeAds are YouTube's ad-only hosts: blocked like any ad domain (if a
-// list has them), though they're under youtube.com. Nothing YouTube's pages
-// or player need is served from them.
-var youtubeAds = toSet([]string{"ads.youtube.com"})
-
-// IsYouTube reports whether host belongs to YouTube and must be left alone.
-func IsYouTube(host string) bool {
-	host = normalize(host)
-	return inSuffixSet(toSet(protected), host) && !inSuffixSet(youtubeAds, host)
 }
 
-// YouTubeOff reports whether the user turned off YouTube ad blocking by
-// allowing a YouTube domain (`shoo allow youtube.com`).
-func (l *List) YouTubeOff() bool {
-	for d := range l.allowed {
-		if IsYouTube(d) {
-			return true
-		}
-	}
-	return false
-}
+var untouchedSet = toSet(untouched)
 
-// YouTubeOff reads the allow file in dir and reports whether it turns off
-// YouTube ad blocking (see List.YouTubeOff).
-func YouTubeOff(dir string) (bool, error) {
-	allowed, err := readDomainsFile(filepath.Join(dir, AllowFile))
-	if err != nil {
-		return false, err
-	}
-	return NewList(nil, allowed).YouTubeOff(), nil
-}
-
-// protectedHost reports whether host is one of YouTube's own hosts.
-func (l *List) protectedHost(host string) bool {
-	return inSuffixSet(l.prot, host) && !inSuffixSet(youtubeAds, host)
-}
+// Untouched reports whether host is a site shoo never changes (YouTube).
+func Untouched(host string) bool { return inSuffixSet(untouchedSet, normalize(host)) }
 
 // List decides which hosts are blocked.
 type List struct {
 	blocked map[string]struct{}
 	allowed map[string]struct{}
-	prot    map[string]struct{}
 	skip    map[string]struct{} // never decrypted
 }
 
 // NewList builds a list. Blocking a domain also blocks its subdomains;
 // allowed and YouTube domains always win.
 func NewList(blocked, allowed []string) *List {
-	l := &List{blocked: map[string]struct{}{}, allowed: map[string]struct{}{}, prot: toSet(protected), skip: toSet(Exclusions())}
+	l := &List{blocked: map[string]struct{}{}, allowed: map[string]struct{}{}, skip: toSet(append(Exclusions(), untouched...))}
 	for _, d := range blocked {
 		if d = normalize(d); validDomain(d) {
 			l.blocked[d] = struct{}{}
@@ -112,18 +78,14 @@ func NewList(blocked, allowed []string) *List {
 
 // Blocked reports whether connections to host should be refused.
 func (l *List) Blocked(host string) bool {
-	host = normalize(host)
-	if l.protectedHost(host) || inSuffixSet(l.allowed, host) {
-		return false
-	}
-	return inSuffixSet(l.blocked, host)
+	return !l.Exempt(host) && inSuffixSet(l.blocked, normalize(host))
 }
 
 // Exempt reports whether host must never be blocked, not even one URL of
-// it: YouTube (handled by its own code) and domains the user allowed.
+// it: YouTube and domains the user allowed.
 func (l *List) Exempt(host string) bool {
 	host = normalize(host)
-	return l.protectedHost(host) || inSuffixSet(l.allowed, host)
+	return Untouched(host) || inSuffixSet(l.allowed, host)
 }
 
 // Decrypt reports whether the proxy may decrypt host (to block ads in it and
@@ -143,8 +105,6 @@ func (l *List) AddSkip(domains []string) {
 
 // Len is the number of blocked entries.
 func (l *List) Len() int { return len(l.blocked) }
-
-func (l *List) pacSkip() []string { return sortedKeys(l.skip) }
 
 // SkipDomains are all never-decrypted domains: built-in and the user's own.
 func (l *List) SkipDomains() []string { return sortedKeys(l.skip) }

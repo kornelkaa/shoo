@@ -32,24 +32,8 @@ func verify(a *Authority, host string, leaf *x509.Certificate) error {
 	return err
 }
 
-func TestLeafVerifiesForYouTube(t *testing.T) {
-	a := newTestCA(t)
-	for _, h := range []string{"www.youtube.com", "youtube.com", "m.youtube.com", "youtubei.googleapis.com"} {
-		c, err := a.LeafFor(h)
-		if err != nil {
-			t.Fatalf("%s: %v", h, err)
-		}
-		if err := verify(a, h, c.Leaf); err != nil {
-			t.Errorf("%s: %v", h, err)
-		}
-	}
-}
-
 func TestLeafForAnySite(t *testing.T) {
 	a := newTestCA(t)
-	if Constrained(a.Cert) {
-		t.Error("new CA should not be limited to YouTube")
-	}
 	for _, h := range []string{"www.dictionary.com", "example.com", "a-b_c.example.org"} {
 		c, err := a.LeafFor(h)
 		if err != nil {
@@ -139,25 +123,25 @@ func TestLifetime(t *testing.T) {
 
 func TestReplaceReason(t *testing.T) {
 	a := newTestCA(t)
-	if r := ReplaceReason(a.Cert, testExcluded, true); r != "" {
+	if r := ReplaceReason(a.Cert, testExcluded); r != "" {
 		t.Errorf("new CA: %q", r)
 	}
-	if r := ReplaceReason(a.Cert, append(testExcluded, "newbank.example"), true); r == "" {
+	if r := ReplaceReason(a.Cert, append(testExcluded, "newbank.example")); r == "" {
 		t.Error("CA missing a new exclusion should be replaced")
 	}
 	old := *a.Cert
 	old.ExcludedDNSDomains = nil
-	if ReplaceReason(&old, testExcluded, true) == "" {
+	if ReplaceReason(&old, testExcluded) == "" {
 		t.Error("CA without exclusions should be replaced")
 	}
-	yt := *a.Cert
-	yt.ExcludedDNSDomains, yt.PermittedDNSDomains = nil, []string{"youtube.com"}
-	if ReplaceReason(&yt, testExcluded, false) != "" || ReplaceReason(&yt, testExcluded, true) == "" {
-		t.Error("YouTube-only CA: keep for YouTube-only use, replace otherwise")
+	lim := *a.Cert
+	lim.PermittedDNSDomains = []string{"youtube.com"} // as the first versions made
+	if ReplaceReason(&lim, testExcluded) == "" || (&Authority{Cert: &lim}).CanSign("example.com") {
+		t.Error("a CA for a few sites only should be replaced, and not used")
 	}
 	soon := *a.Cert
 	soon.NotAfter = time.Now().Add(10 * 24 * time.Hour)
-	if ReplaceReason(&soon, testExcluded, true) == "" {
+	if ReplaceReason(&soon, testExcluded) == "" {
 		t.Error("expiring CA should be replaced")
 	}
 }

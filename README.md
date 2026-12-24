@@ -14,34 +14,29 @@ macOS; see [Linux](#linux) and [Windows](#windows) for what's different there.
   site that otherwise loads, e.g. `||example.com/ads/*$script,third-party` or
   `.facebook.com/tr/$image`. Rules can be limited to request types, third-party requests
   and pages (`$domain=`), with `@@` exceptions, `$important` and `$badfilter`. Pages
-  themselves are never blocked, and neither is YouTube (it has its own code; only its
-  ad host `ads.youtube.com` is blocked) or anything
-  you `shoo allow`. Rules that need uBlock Origin's scripts or features (`$redirect`,
+  themselves are never blocked, and neither is anything you `shoo allow`. Rules that need uBlock Origin's scripts or features (`$redirect`,
   `$removeparam`, `$csp`, ...) are skipped instead of half-applied.
 - **Ad boxes:** every page gets two stylesheets (served by the proxy from
   `assets.shoo.internal`) built from the element-hiding rules of
   [EasyList](https://easylist.to), uBlock Origin's lists and
   [Hufilter](https://github.com/hufilter/hufilter) (~26k rules), e.g. `dictionary.com##[id^="dco"]`. The page's Content-Security-Policy is
   adjusted so the stylesheets are allowed.
-- **YouTube:** the ad fields (`adPlacements`, `playerAds`, `adSlots`,
-  `adBreakHeartbeatParams`) are removed from watch pages and API responses, and a backup
-  script skips an ad that still plays.
+- **YouTube is left alone:** shoo never decrypts or blocks it, so YouTube shows its ads.
 - **DNS:** a small DNS server answers ad domains with 0.0.0.0, for apps that don't use the
   proxy and as a fallback if the proxy stops. Everything else goes to your network's DNS.
 
 ```
 most websites          → proxy: decrypted, ad domains and ad URLs blocked, ad boxes hidden
-YouTube                → proxy: same, plus ad fields removed
-never-decrypted sites  → direct (banks, logins, payments, Apple services, video streams)
+never-decrypted sites  → direct (banks, logins, payments, Apple services, YouTube)
 ad domains (any app)   → DNS answers 0.0.0.0
 ```
 
 - **Never decrypted** (`internal/sites/exclusions.txt`): logins
   (Google, Apple, Microsoft), banks (worldwide) and payments, password managers,
   government sites, messaging, email and documents (Outlook, Google Docs/Drive), AWS sign-in,
-  Apple services, YouTube's video stream. Add more with
+  Apple services. YouTube isn't decrypted either. Add more with
   `shoo skip example.com`. If an app refuses shoo's certificate (some apps only trust their
-  own), shoo stops decrypting that site automatically.
+  own), shoo stops decrypting that site for an hour, then tries again.
 - **The certificate** is made on your Mac when you run setup, and its private key is
   readable only by your user. It works for most websites: anyone who stole that key
   file could impersonate them to this Mac. It can't sign for IP addresses or for the
@@ -49,8 +44,8 @@ ad domains (any app)   → DNS answers 0.0.0.0
   macOS enforces), so a stolen key can't fake your bank or password manager. It lasts two
   years; `shoo status` shows the date, and `shoo setup` replaces it in its last month (one
   password prompt). Two days before it expires the proxy stops decrypting, so websites keep
-  working. (`shoo setup` also replaces certificates from older versions: YouTube-only ones,
-  and ones without the excluded names.)
+  working. (`shoo setup` also replaces damaged certificates, and ones from older versions
+  without the excluded names.)
 - If the proxy stops, Safari connects directly: websites keep working, with ad boxes, and
   ad domains stay blocked by DNS.
 
@@ -78,11 +73,7 @@ go build -o shoo ./cmd/shoo
 
 `setup` asks a few questions first (arrow keys + Enter):
 
-- block YouTube ads (default yes). This can be buggy: sometimes a video won't load or an
-  ad still plays. After a while YouTube may also notice and stop you from watching videos
-  until you turn it off. Turning it off is the same as `shoo allow youtube.com`.
-- block ads on other websites: off, balanced, strict (default) or max (at least one of
-  these two must be on)
+- how much to block: balanced, strict (default) or max
 - start automatically at login (default yes; otherwise `shoo start` when you want it)
 - a summary of the two password prompts, and whether to continue
 
@@ -92,9 +83,10 @@ questions). Then it:
 1. creates this Mac's certificate and trusts it (macOS password window)
 2. downloads the ad-domain and element-hiding lists (refreshed automatically every week)
 3. installs the background service
-4. points macOS at the PAC file and, if blocking other websites, installs the DNS service
+4. points macOS at the PAC file, installs the DNS service
    and sets it as your DNS (sudo password in Terminal). Your previous DNS settings are
-   saved and put back by `shoo uninstall`.
+   saved and put back by `shoo uninstall`. If they can't be put back, uninstall says so and
+   keeps the DNS service, so you're never left without DNS.
 
 Then quit Safari (⌘Q) and open it again. Running `setup` again is safe.
 
@@ -113,7 +105,7 @@ command above. `setup` does this:
 3. installs the background service as a systemd user service
    (`~/.config/systemd/user/shoo.service`)
 4. sets the automatic proxy URL in GNOME's and KDE's proxy settings (no password; Chrome
-   and Firefox use them by default) and, if blocking other websites, installs the DNS
+   and Firefox use them by default) and installs the DNS
    service (`/etc/systemd/system/shoo-dns.service`, sudo). It runs as you, with only the
    right to open the DNS port, from a root-owned copy of shoo in `/usr/local/libexec/shoo`.
    NetworkManager sends all lookups to it (`/etc/NetworkManager/conf.d/90-shoo-dns.conf`);
@@ -137,10 +129,10 @@ shoo stats                       # charts: blocked today, last 24 hours, 30 days
 shoo setup                       # change your choices
 shoo start / shoo stop           # start or stop the background service
 shoo allow example.com           # a site broke: never block it
-shoo allow youtube.com           # turn off YouTube ad blocking (YouTube shows ads again)
 shoo skip example.com            # a site or app broke: never decrypt it
 shoo block ads.example.com       # block something extra
-shoo update-lists -level balanced   # fewer blocked domains if sites break (strict = default, max = most)
+shoo update-lists                # download the lists now (they also refresh every week)
+shoo update-lists -level balanced   # change the level: fewer blocked domains if sites break
 ```
 
 Blocking levels, scored on the
@@ -152,9 +144,10 @@ Blocking levels, scored on the
 | `strict` (default) | StevenBlack + HaGeZi Pro | ~280k | 98% |
 | `max` | StevenBlack + HaGeZi Pro++ | ~290k | 98%, blocks more trackers the test doesn't check |
 
-Logs (macOS; see [Linux](#linux) for its paths): `~/Library/Logs/shoo.log` (`removed N ad fields` on YouTube, list refreshes, errors) and
-`/Library/Logs/shoo-dns.log`. Blocked domains aren't logged by name, so the logs don't become
-a record of the sites you visit (`shoo-debug` logs them).
+Logs (macOS; see [Linux](#linux) for its paths): `~/Library/Logs/shoo.log` (list refreshes, errors) and
+`/Library/Logs/shoo-dns.log`. Websites and blocked domains aren't logged by name, so the logs
+don't become a record of the sites you visit. When shoo starts, a `shoo.log` over 10 MB is
+moved to `shoo.log.old` and a DNS log over 10 MB is emptied.
 
 Stats (`shoo stats`): the proxy and the DNS server count what they block, by hour and by type,
 in `stats.json` and `stats-dns.json` in shoo's folder (readable only by you). For the "most
@@ -168,6 +161,14 @@ scriptlets, `:has-text()` and other procedural filters) aren't supported, nor ar
 that redirect or rewrite requests. Never-decrypted sites aren't cleaned up. Apps
 that use the system proxy settings also go through shoo. Browsers or apps with their own
 encrypted DNS (and iCloud Private Relay) skip the DNS part.
+
+On a Mac with several accounts, only one person can use shoo. macOS has one proxy setting for
+everyone, but only your account trusts your certificate: while shoo runs, other people's
+browsers show certificate errors. Before they use the Mac, log out (switching users isn't
+enough) or run `shoo stop`.
+
+If you use several network locations (System Settings > Network), shoo only changes the one
+in use. After `shoo uninstall`, check the others: remove `127.0.0.1` from their DNS servers.
 
 ## Windows
 
@@ -220,23 +221,6 @@ Logs: `%LOCALAPPDATA%\shoo\shoo.log` (moved to `shoo.log.old` once it passes 10 
 `shoo uninstall` also removes `%ProgramFiles%\shoo` and its PATH entry, in the same admin
 step as the DNS service, unless someone else on the PC still uses shoo.
 
-## When an ad gets through
-
-`shoo-debug` runs exactly like `shoo run` (same YouTube and other-site code,
-unchanged) and also records what YouTube sends. Use it in place of the normal proxy
-until an ad gets through:
-
-```sh
-go build -o shoo-debug ./cmd/shoo-debug
-./shoo-debug        # stop `shoo run` first; Ctrl+C when done
-```
-
-Results go to `~/Library/Logs/shoo-debug/<time>/events.log` (Linux:
-`~/.local/state/shoo-debug/<time>/events.log`, Windows:
-`%LOCALAPPDATA%\shoo\shoo-debug\<time>\events.log`) and stay on your computer.
-`AD-EVENT` lines are the player reporting an ad; `LEAK?` lines are responses that still
-contain ad data after shoo's removal (saved in `responses/`).
-
 ## Uninstall
 
 ```sh
@@ -260,12 +244,8 @@ request. `install.sh` and `install.ps1` always install the latest release.
 ## Layout
 
 - `internal/proxy` – the proxy: decrypts sites (except the never-decrypt list), answers
-  ad domains and ad URLs with a network error, links the hiding stylesheets into pages,
-  removes YouTube ad data
+  ad domains and ad URLs with a network error, links the hiding stylesheets into pages
 - `internal/certs` – this Mac's certificate authority
-- `internal/prune` – which YouTube responses to edit and which keys to delete
-- `internal/ytskip` – backup for YouTube ads that get past the removal: a script in YouTube
-  pages that, only while an ad is playing, mutes it, jumps to its end and presses Skip
 - `internal/cosmetic` – element-hiding rules (EasyList syntax) → CSS, CSP patching, page
   injection; downloads the filter lists
 - `internal/netfilter` – URL rules (EasyList syntax): parsing, an index for fast lookups,
@@ -284,7 +264,6 @@ request. `install.sh` and `install.ps1` always install the latest release.
   `certutil`, `gsettings`/KDE settings, NetworkManager) in `linux*.go`; what those two share
   in `unix.go`; Windows (certificate store, proxy setting, scheduled task, DNS service) in
   `*_windows.go`
-- `cmd/shoo-debug` – the proxy plus YouTube recording, for when an ad gets through
 - `install.sh`, `install.ps1` – the installers; `scripts/release.sh` – publishes a release
 
 ## License

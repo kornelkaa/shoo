@@ -15,7 +15,7 @@ func TestRecorder(t *testing.T) {
 	r.Add(Domain, "ads.doubleclick.net")
 	r.Add(Domain, "doubleclick.net")
 	r.Add(Script, "www.google-analytics.com")
-	r.Add(YouTube, "")
+	r.Add(Other, "")
 	now = now.Add(-25 * time.Hour) // yesterday
 	r.Add(Image, "pixel.facebook.com")
 	now = now.Add(25 * time.Hour)

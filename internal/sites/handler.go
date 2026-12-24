@@ -23,9 +23,6 @@ type Handler struct {
 	Proxy http.Handler
 	Addr  string
 	Log   *log.Logger
-	// LogBlocked logs each blocked site. Off normally: the log would become
-	// a record of the sites you visit.
-	LogBlocked bool
 	// Stats counts what was blocked (nil: not counted).
 	Stats *stats.Recorder
 
@@ -34,7 +31,7 @@ type Handler struct {
 	blocked atomic.Int64
 }
 
-// NewHandler wraps the YouTube proxy with ad-domain blocking.
+// NewHandler wraps the proxy with ad-domain blocking.
 func NewHandler(proxy http.Handler, addr string, list *List, logger *log.Logger) *Handler {
 	h := &Handler{Proxy: proxy, Addr: addr, Log: logger}
 	h.SetList(list)
@@ -80,7 +77,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Proxy.ServeHTTP(w, r)
 }
 
-// Blocked reports whether host is an ad domain, and counts and logs it.
+// Blocked reports whether host is an ad domain, and counts it.
 // The proxy answers such requests itself (inside the decrypted connection,
 // so macOS has nothing to retry directly).
 func (h *Handler) Blocked(host string) bool {
@@ -89,9 +86,6 @@ func (h *Handler) Blocked(host string) bool {
 	}
 	h.blocked.Add(1)
 	h.Stats.Add(stats.Domain, host)
-	if h.LogBlocked {
-		h.Log.Printf("blocked %s", host)
-	}
 	return true
 }
 
@@ -106,47 +100,54 @@ func (h *Handler) CountBlocked(kind, host string) {
 	h.Stats.Add(kind, host)
 }
 
-// Decrypt reports whether the proxy may decrypt host.
-func (h *Handler) Decrypt(host string) bool { return h.list.Load().Decrypt(host) }
+// Decrypt reports whether the proxy decrypts host. Blocked sites are, even
+// on the never-decrypt list: their requests are refused inside the connection.
+func (h *Handler) Decrypt(host string) bool {
+	l := h.list.Load()
+	return l.Decrypt(host) || l.Blocked(host)
+}
 
 // Watch reloads the list when any list file in dir changes.
 func (h *Handler) Watch(dir string, every time.Duration) {
-	last := listFilesState(dir)
-	for range time.Tick(every) {
-		cur := listFilesState(dir)
-		if cur == last {
-			continue
-		}
-		last = cur
+	WatchFiles(ListFiles(dir), every, func() {
 		l, err := Load(dir)
 		if err != nil {
 			h.Log.Printf("reloading block list: %v", err)
-			continue
+			return
 		}
 		h.SetList(l)
 		h.Log.Printf("block list reloaded: %d domains", l.Len())
+	})
+}
+
+// ListFiles are the files Load reads from dir.
+func ListFiles(dir string) []string {
+	var out []string
+	for _, f := range []string{BlocklistFile, BlockFile, AllowFile, SkipFile} {
+		out = append(out, filepath.Join(dir, f))
+	}
+	return out
+}
+
+// WatchFiles calls changed whenever one of the files at paths changes.
+func WatchFiles(paths []string, every time.Duration, changed func()) {
+	last := filesState(paths)
+	for range time.Tick(every) {
+		if cur := filesState(paths); cur != last {
+			last = cur
+			changed()
+		}
 	}
 }
 
-func listFilesState(dir string) string {
+func filesState(paths []string) string {
 	var b strings.Builder
-	for _, f := range []string{BlocklistFile, BlockFile, AllowFile, SkipFile} {
-		if fi, err := os.Stat(filepath.Join(dir, f)); err == nil {
+	for _, p := range paths {
+		if fi, err := os.Stat(p); err == nil {
 			fmt.Fprintf(&b, "%d/%d;", fi.ModTime().UnixNano(), fi.Size())
 		} else {
 			b.WriteString("-;")
 		}
 	}
 	return b.String()
-}
-
-// WatchFiles calls changed whenever a list file in dir changes.
-func WatchFiles(dir string, every time.Duration, changed func()) {
-	last := listFilesState(dir)
-	for range time.Tick(every) {
-		if cur := listFilesState(dir); cur != last {
-			last = cur
-			changed()
-		}
-	}
 }

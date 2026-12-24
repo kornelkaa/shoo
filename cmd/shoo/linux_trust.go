@@ -60,12 +60,12 @@ var systemBundles = []string{
 	"/var/lib/ca-certificates/ca-bundle.pem",            // openSUSE
 }
 
-// systemTrusted reports whether a YouTube certificate signed by ca is
+// systemTrusted reports whether a certificate signed by ca is
 // accepted with the system's certificate bundle, the way curl and most
 // apps check it. The bundle is read fresh (not cached like
 // x509.SystemCertPool), so a change made a moment ago counts.
 func systemTrusted(ca *certs.Authority) bool {
-	leaf, err := ca.LeafFor("www.youtube.com")
+	leaf, err := ca.LeafFor(trustTestHost)
 	if err != nil {
 		return false
 	}
@@ -80,7 +80,7 @@ func systemTrusted(ca *certs.Authority) bool {
 		}
 		pool := x509.NewCertPool()
 		pool.AppendCertsFromPEM(b)
-		if _, err := c.Verify(x509.VerifyOptions{Roots: pool, DNSName: "www.youtube.com"}); err == nil {
+		if _, err := c.Verify(x509.VerifyOptions{Roots: pool, DNSName: trustTestHost}); err == nil {
 			return true
 		}
 	}

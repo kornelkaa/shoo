@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 )
@@ -120,45 +119,20 @@ func AddDomain(dir, file, domain string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	// A file edited by hand may not end with a newline.
+	line := domain + "\n"
+	if b, err := os.ReadFile(path); err == nil && len(b) > 0 && b[len(b)-1] != '\n' {
+		line = "\n" + line
+	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintln(f, domain); err != nil {
+	if _, err := f.WriteString(line); err != nil {
 		f.Close()
 		return err
 	}
 	return f.Close()
-}
-
-// SetYouTube turns YouTube ad blocking on or off. Off is a YouTube domain in
-// the allow file (as `shoo allow youtube.com` adds); on removes every
-// YouTube line from it and keeps the rest.
-func SetYouTube(dir string, on bool) error {
-	if !on {
-		return AddDomain(dir, AllowFile, "youtube.com")
-	}
-	path := filepath.Join(dir, AllowFile)
-	b, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var out []string
-	changed := false
-	for _, line := range strings.SplitAfter(string(b), "\n") {
-		if ds, _ := ParseHosts(strings.NewReader(line)); slices.ContainsFunc(ds, IsYouTube) {
-			changed = true
-			continue
-		}
-		out = append(out, line)
-	}
-	if !changed {
-		return nil
-	}
-	return writeFileAtomic(path, []byte(strings.Join(out, "")))
 }
 
 func writeFileAtomic(path string, data []byte) error {

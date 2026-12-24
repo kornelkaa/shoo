@@ -1,15 +1,13 @@
 // Package proxy is the local HTTP proxy. It decrypts HTTPS so it can:
-//   - remove YouTube's ad data (internal/prune),
 //   - answer requests to ad domains itself, so they never load,
 //   - link stylesheets into pages that hide ad boxes (internal/cosmetic).
 //
 // Which sites are decrypted is up to Decrypt; the rest are tunneled through
-// untouched. Without Decrypt only YouTube is decrypted.
+// untouched.
 package proxy
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -20,29 +18,26 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
-	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"shoo/internal/certs"
 	"shoo/internal/cosmetic"
-	"shoo/internal/local"
-	"shoo/internal/prune"
 )
 
-const maxBody = 32 << 20 // responses bigger than this are passed through
+// retryRefused is how long a site isn't decrypted after an app refused shoo's
+// certificate for it.
+const retryRefused = time.Hour
 
 type Proxy struct {
-	CA    *certs.Authority
-	Rules prune.Rules
+	CA *certs.Authority
 	// Upstream sends requests to the real servers.
 	Upstream http.RoundTripper
 	Log      *log.Logger
-	// Addr is the proxy's own host:port, written into the PAC file.
-	Addr string
 
-	// Decrypt reports whether HTTPS to host may be decrypted (nil: YouTube only).
+	// Decrypt reports whether HTTPS to host is decrypted (nil: nothing is).
 	Decrypt func(host string) bool
 	// Blocked reports whether host is an ad domain; its requests fail (see
 	// refuse) instead of reaching the site (nil: nothing blocked).
@@ -52,26 +47,15 @@ type Proxy struct {
 	// Filter reports whether one request (to scheme://host) should be
 	// blocked by URL, e.g. a single ad script on a site (nil: off).
 	Filter func(r *http.Request, scheme, host string) bool
-	// YouTubeOff reports whether YouTube ad blocking is turned off (nil:
-	// on). YouTube is then tunneled untouched, like any never-decrypt site.
-	YouTubeOff func() bool
-	// Pruned is called when ad fields were removed from a YouTube
-	// response (nil: nothing).
-	Pruned func()
 
 	once  sync.Once
 	conns *connListener
 	// rejected holds hosts whose client refused our certificate (an app
-	// that pins its certificates): they're tunneled from then on.
+	// that pins its certificates) and when: they're tunneled for a while.
 	rejected sync.Map
 }
 
 func (p *Proxy) blocked(host string) bool { return p.Blocked != nil && p.Blocked(host) }
-
-// youTubeHandled reports whether host is YouTube and its ads are removed.
-func (p *Proxy) youTubeHandled(host string) bool {
-	return certs.Allowed(host) && (p.YouTubeOff == nil || !p.YouTubeOff())
-}
 
 // shouldDecrypt decides whether a CONNECT to host:443 is decrypted.
 func (p *Proxy) shouldDecrypt(host string) bool {
@@ -84,23 +68,16 @@ func (p *Proxy) shouldDecrypt(host string) bool {
 	if p.Cosmetic != nil && host == cosmetic.AssetHost {
 		return true
 	}
-	if _, ok := p.rejected.Load(host); ok {
+	if at, ok := p.rejected.Load(host); ok && time.Since(at.(time.Time)) < retryRefused {
 		return false
 	}
-	if certs.Allowed(host) && !p.youTubeHandled(host) && !p.blocked(host) {
-		return false // YouTube ad blocking is off
-	}
-	if p.Decrypt == nil {
-		return certs.Allowed(host)
-	}
-	return p.Decrypt(host) || p.blocked(host)
+	return p.Decrypt != nil && p.Decrypt(host)
 }
 
 // New returns a proxy with a sensible upstream transport.
-func New(ca *certs.Authority, rules prune.Rules, logger *log.Logger) *Proxy {
+func New(ca *certs.Authority, logger *log.Logger) *Proxy {
 	return &Proxy{
-		CA:    ca,
-		Rules: rules,
+		CA: ca,
 		Upstream: &http.Transport{
 			Proxy:               nil, // never loop back through a system proxy
 			DialContext:         (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -115,7 +92,13 @@ func New(ca *certs.Authority, rules prune.Rules, logger *log.Logger) *Proxy {
 
 func (p *Proxy) start() {
 	p.conns = newConnListener()
+	// HTTP/2 too: browsers limit how many connections they open to a proxy.
+	// "Unencrypted" because TLS already ended in intercept.
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
 	srv := &http.Server{
+		Protocols:         protocols,
 		Handler:           p.reverseProxy(),
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       120 * time.Second,
@@ -138,11 +121,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.handleConnect(w, r)
 	case r.URL.IsAbs() && r.URL.Scheme == "http":
 		p.plainHTTP().ServeHTTP(w, r)
-	case r.Method == http.MethodGet && r.URL.Path == "/proxy.pac" && local.Request(r):
-		w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
-		w.Header().Set("Cache-Control", "no-store")
-		local.NoEmbed(w)
-		io.WriteString(w, PAC(p.Addr))
 	default:
 		http.Error(w, "shoo proxy", http.StatusBadRequest)
 	}
@@ -193,7 +171,7 @@ type mitmConn struct {
 func (p *Proxy) intercept(conn net.Conn, connectHost string) {
 	tlsConn := tls.Server(conn, &tls.Config{
 		MinVersion: tls.VersionTLS12,
-		NextProtos: []string{"http/1.1"},
+		NextProtos: []string{"h2", "http/1.1"},
 		GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
 			name := hello.ServerName
 			if name == "" {
@@ -207,9 +185,10 @@ func (p *Proxy) intercept(conn net.Conn, connectHost string) {
 		if err := tlsConn.Handshake(); err != nil {
 			if strings.Contains(err.Error(), "remote error") {
 				// The client refused our certificate (an app that only
-				// trusts its own). Stop decrypting this site.
+				// trusts its own). Stop decrypting this site for a while. The
+				// log must not say which site.
 				p.rejected.Store(connectHost, time.Now())
-				p.Log.Printf("%s: the app refused shoo's certificate; no longer decrypting it", connectHost)
+				p.Log.Printf("an app refused shoo's certificate for a site; not decrypting that site for %v", retryRefused)
 			}
 			tlsConn.Close()
 			return
@@ -227,22 +206,21 @@ func (p *Proxy) reverseProxy() http.Handler {
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// Send the query exactly as the browser wrote it. ReverseProxy
 			// drops parameters containing ";", which breaks URLs like Google
-			// Fonts' family=Roboto:wght@300;400 (YouTube's text font).
+			// Fonts' family=Roboto:wght@300;400.
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.URL.Scheme = "https"
 			pr.Out.URL.Host = pr.In.Host
 			pr.Out.Host = pr.In.Host
-			yt := certs.Allowed(hostOnly(pr.In.Host))
-			if (yt && p.Rules.Matches(pr.In.URL.Path)) || ((yt || p.Cosmetic != nil) && isPage(pr.In)) {
+			if p.Cosmetic != nil && isPage(pr.In) {
 				// Let the Go transport request gzip and decompress it for us,
-				// so the body we edit is plain JSON or HTML.
+				// so the body we edit is plain HTML.
 				pr.Out.Header.Del("Accept-Encoding")
 			}
 		},
 		Transport:      p.Upstream,
 		ModifyResponse: p.modifyResponse,
 		FlushInterval:  -1,
-		ErrorLog:       p.Log,
+		ErrorLog:       noLog,
 		ErrorHandler:   p.proxyError,
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -281,100 +259,22 @@ func isPage(r *http.Request) bool {
 }
 
 func (p *Proxy) modifyResponse(resp *http.Response) error {
-	host := hostOnly(resp.Request.Host)
-	if p.youTubeHandled(host) {
-		if err := p.pruneYouTube(resp); err != nil {
-			return err
-		}
-	}
 	if p.Cosmetic != nil && resp.StatusCode == http.StatusOK && isPage(resp.Request) {
 		mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 		ce := resp.Header.Get("Content-Encoding")
 		if mt == "text/html" && (ce == "" || ce == "identity") {
-			p.Cosmetic.Inject(host, resp)
+			p.Cosmetic.Inject(hostOnly(resp.Request.Host), resp)
 		}
 	}
 	return nil
-}
-
-// pruneYouTube removes ad data from YouTube's player responses and pages.
-func (p *Proxy) pruneYouTube(resp *http.Response) error {
-	path := resp.Request.URL.Path
-	if resp.StatusCode != http.StatusOK {
-		return nil
-	}
-	mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	isJSON := mt == "application/json" && p.Rules.Matches(path)
-	isHTML := mt == "text/html"
-	if !isJSON && !isHTML {
-		return nil
-	}
-	if ce := resp.Header.Get("Content-Encoding"); ce != "" && ce != "identity" {
-		p.Log.Printf("%s: unexpected Content-Encoding %q, passing through", path, ce)
-		return nil
-	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
-	if err != nil {
-		resp.Body.Close()
-		return err
-	}
-	if len(body) > maxBody {
-		p.Log.Printf("%s: body over %d bytes, passing through", path, maxBody)
-		resp.Body = rejoin(body, resp.Body)
-		return nil
-	}
-	resp.Body.Close()
-
-	var out []byte
-	var n int
-	if isHTML {
-		out, n = p.Rules.HTML(body)
-	} else if out, n, err = p.Rules.JSON(body); err != nil {
-		p.Log.Printf("%s: could not parse JSON: %v", path, err)
-	}
-	if n > 0 {
-		p.Log.Printf("%s: removed %d ad fields", path, n)
-		if p.Pruned != nil {
-			p.Pruned()
-		}
-	}
-	setBody(resp, out)
-	return nil
-}
-
-// PAC returns a proxy auto-config script that sends only YouTube through the
-// proxy at addr. If the proxy isn't running, browsers fall back to DIRECT,
-// so YouTube keeps working (with ads) instead of breaking.
-func PAC(addr string) string {
-	var conds []string
-	for _, d := range certs.AllowedDomains {
-		conds = append(conds, fmt.Sprintf("host == %q || dnsDomainIs(host, %q)", d, "."+d))
-	}
-	return fmt.Sprintf(`function FindProxyForURL(url, host) {
-  host = host.toLowerCase();
-  if (%s) {
-    return "PROXY %s; DIRECT";
-  }
-  return "DIRECT";
-}
-`, strings.Join(conds, " ||\n      "), addr)
-}
-
-// rejoin puts the part of a body that was already read back in front of
-// the rest, so a body too big to edit passes through whole.
-func rejoin(head []byte, rest io.ReadCloser) io.ReadCloser {
-	return struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(bytes.NewReader(head), rest), rest}
 }
 
 // proxyError answers a request the site couldn't be reached for. A client
 // that went away (a closed tab, a cancelled fetch) is normal and not logged.
+// The page gets the full error, the log only its kind: see errorKind.
 func (p *Proxy) proxyError(w http.ResponseWriter, r *http.Request, err error) {
 	if !errors.Is(err, context.Canceled) {
-		p.Log.Printf("proxy error: %v", err)
+		p.Log.Printf("proxy error: %s", errorKind(err))
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -382,15 +282,30 @@ func (p *Proxy) proxyError(w http.ResponseWriter, r *http.Request, err error) {
 	fmt.Fprintf(w, "shoo couldn't reach this site: %v\n\nIf it works without shoo, stop decrypting it with:\n  shoo skip %s\n", err, hostOnly(r.Host))
 }
 
-func setBody(resp *http.Response, b []byte) {
-	resp.Body = io.NopCloser(bytes.NewReader(b))
-	resp.ContentLength = int64(len(b))
-	resp.Header.Set("Content-Length", strconv.Itoa(len(b)))
-	resp.Header.Del("Content-Encoding")
+// noLog drops ReverseProxy's own messages: they name the addresses of the
+// sites being visited.
+var noLog = log.New(io.Discard, "", 0)
+
+// errorKind describes err without the site's name or address, which error
+// texts contain: the log must not become a record of the sites you visit.
+func errorKind(err error) string {
+	var dns *net.DNSError
+	var cert *tls.CertificateVerificationError
+	var timeout net.Error
+	switch {
+	case errors.As(err, &dns):
+		return "a site's name couldn't be looked up"
+	case errors.As(err, &cert):
+		return "a site's certificate isn't valid"
+	case errors.As(err, &timeout) && timeout.Timeout():
+		return "a site took too long to answer"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "a site refused the connection"
+	}
+	return "the connection to a site failed"
 }
 
-// plainHTTP forwards http:// requests (e.g. http://youtube.com, which just
-// redirects to https). Blocked requests fail (see refuse).
+// plainHTTP forwards http:// requests. Blocked requests fail (see refuse).
 func (p *Proxy) plainHTTP() http.Handler {
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -399,7 +314,7 @@ func (p *Proxy) plainHTTP() http.Handler {
 			pr.Out.Host = pr.In.URL.Host
 		},
 		Transport:    p.Upstream,
-		ErrorLog:     p.Log,
+		ErrorLog:     noLog,
 		ErrorHandler: p.proxyError,
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -427,9 +342,24 @@ func tunnel(client net.Conn, target string) {
 	}
 	defer server.Close()
 	done := make(chan struct{}, 2)
-	go func() { io.Copy(server, client); done <- struct{}{} }()
-	go func() { io.Copy(client, server); done <- struct{}{} }()
+	// Each direction ends by itself: a client may finish sending before the
+	// answer comes.
+	go func() { io.Copy(server, client); closeWrite(server); done <- struct{}{} }()
+	go func() { io.Copy(client, server); closeWrite(client); done <- struct{}{} }()
 	<-done
+	<-done
+}
+
+// closeWrite tells the other end of c that nothing more is coming.
+func closeWrite(c net.Conn) {
+	if b, ok := c.(*bufConn); ok {
+		c = b.Conn
+	}
+	if t, ok := c.(*net.TCPConn); ok {
+		t.CloseWrite()
+		return
+	}
+	c.Close()
 }
 
 func hostOnly(hostport string) string {

@@ -36,7 +36,7 @@ const (
 	reopenBrief  = "reopen your browser if it doesn't"
 	notAdminHint = "from a normal terminal, not as administrator; Windows asks when it needs to"
 	trustPrompt  = "Windows will ask you to confirm"
-	stopNote     = "shoo is stopped until `shoo start`.\nMeanwhile YouTube shows ads. Ad domains on other sites stay blocked (DNS keeps running)."
+	stopNote     = "shoo is stopped until `shoo start`.\nMeanwhile some ads show again. Ad domains stay blocked (DNS keeps running)."
 	certStore    = "certificate store"
 )
 
@@ -184,19 +184,23 @@ func untrust(dir string) error {
 	if block == nil {
 		return errors.New("certificate file is not valid PEM")
 	}
-	// Ignore "not found" errors: the goal is just that it's gone.
-	quiet("certutil.exe", "-user", "-delstore", "Root", fmt.Sprintf("%x", sha1.Sum(block.Bytes)))
+	hash := fmt.Sprintf("%x", sha1.Sum(block.Bytes))
+	delErr := quiet("certutil.exe", "-user", "-delstore", "Root", hash)
+	// -store fails when the certificate isn't there, which is the goal.
+	if quiet("certutil.exe", "-user", "-store", "Root", hash) == nil {
+		return errors.Join(errors.New("the certificate is still in the certificate store"), delErr)
+	}
 	return nil
 }
 
 // isTrusted asks Windows (Go's Verify uses the system's check here) whether
-// a YouTube certificate signed by our CA would be accepted.
+// a certificate signed by our CA would be accepted.
 func isTrusted(dir string) (bool, error) {
 	ca, err := certs.Load(dir)
 	if err != nil {
 		return false, err
 	}
-	leaf, err := ca.LeafFor("www.youtube.com")
+	leaf, err := ca.LeafFor(trustTestHost)
 	if err != nil {
 		return false, err
 	}
@@ -204,7 +208,7 @@ func isTrusted(dir string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, err = cert.Verify(x509.VerifyOptions{DNSName: "www.youtube.com"})
+	_, err = cert.Verify(x509.VerifyOptions{DNSName: trustTestHost})
 	return err == nil, nil
 }
 
@@ -241,6 +245,15 @@ func enabledEverywhere(pacURL string) bool {
 	return pac == pacURL
 }
 
+// pacBeforePath keeps the setup script address `enable -force` replaced.
+func pacBeforePath() (string, error) {
+	dir, err := dataDir()
+	return filepath.Join(dir, "proxy-before.json"), err
+}
+
+// pacBeforeKey is its entry in that file.
+const pacBeforeKey = "System proxy"
+
 // enable points the user's proxy setting at our PAC file. It won't replace a
 // different proxy setting the user already has, unless force is set.
 func enable(pacURL string, force bool) error {
@@ -260,6 +273,19 @@ func enable(pacURL string, force bool) error {
 		return err
 	}
 	defer k.Close()
+	if !isShooPAC(cur) {
+		path, err := pacBeforePath()
+		if err != nil {
+			return err
+		}
+		before := map[string][]string{}
+		if cur != "" {
+			before[pacBeforeKey] = []string{cur}
+		}
+		if err := writeBefore(path, before); err != nil {
+			return fmt.Errorf("saving the proxy setting: %w", err)
+		}
+	}
 	if err := k.SetStringValue("AutoConfigURL", pacURL); err != nil {
 		return err
 	}
@@ -268,7 +294,7 @@ func enable(pacURL string, force bool) error {
 	return nil
 }
 
-// disable turns the proxy setting off, only if it's ours.
+// disable puts the proxy setting back, only if it's ours.
 func disable(pacURL string) error {
 	cur, _ := proxySetting()
 	if !isShooPAC(cur) {
@@ -279,12 +305,23 @@ func disable(pacURL string) error {
 		return err
 	}
 	defer k.Close()
-	if err := k.DeleteValue("AutoConfigURL"); err != nil {
+	path, err := pacBeforePath()
+	if err != nil {
+		return err
+	}
+	now := "off"
+	if old := readBefore(path)[pacBeforeKey]; len(old) > 0 {
+		now = "back to " + old[0]
+		err = k.SetStringValue("AutoConfigURL", old[0])
+	} else {
+		err = k.DeleteValue("AutoConfigURL")
+	}
+	if err != nil {
 		return err
 	}
 	proxyChanged()
-	fmt.Printf("  %-24s off\n", "System proxy")
-	return nil
+	fmt.Printf("  %-24s %s\n", "System proxy", now)
+	return writeBefore(path, nil)
 }
 
 // cmdEnable is `shoo enable`.
@@ -323,19 +360,18 @@ func cmdDisable(dir, pacURL string) error {
 	return err
 }
 
-// applyNetwork is setup's last step: the proxy setting and, with wantDNS, the
+// applyNetwork is setup's last step: the proxy setting and the
 // DNS service (admin rights).
-func applyNetwork(exe, dir, addr, pacURL string, wantDNS bool) error {
-	dnsOn := wantDNS && !(dnsInstalledFrom(exe) && dnsServes(dir) && dnsEverywhere() && dnsAnswers())
-	dnsOff := !wantDNS && dnsServes(dir)
-	if enabledEverywhere(pacURL) && !dnsOn && !dnsOff {
+func applyNetwork(exe, dir, addr, pacURL string) error {
+	dnsOn := dnsInstalledFrom(exe) && dnsServes(dir) && dnsEverywhere() && dnsAnswers()
+	if enabledEverywhere(pacURL) && dnsOn {
 		fmt.Println("  already on")
 		return nil
 	}
 	if err := enable(pacURL, false); err != nil {
 		return fmt.Errorf("turning on the proxy setting: %w", err)
 	}
-	if !dnsOn && !dnsOff {
+	if dnsOn {
 		return nil
 	}
 	fmt.Println("  changing DNS needs admin rights: Windows will ask you to confirm")
@@ -343,15 +379,8 @@ func applyNetwork(exe, dir, addr, pacURL string, wantDNS bool) error {
 		fmt.Printf("  note: %s can be changed without admin rights; installing with\n"+
 			"  install.ps1 protects it, so nothing can swap it before it runs as admin\n", exe)
 	}
-	if dnsOn {
-		if err := elevateDNS(exe, dir); err != nil {
-			return fmt.Errorf("turning on DNS: %w", err)
-		}
-	}
-	if dnsOff {
-		if err := elevate(exe, "disable-dns", "-data", dir); err != nil {
-			return fmt.Errorf("removing the DNS service: %w", err)
-		}
+	if err := elevateDNS(exe, dir); err != nil {
+		return fmt.Errorf("turning on DNS: %w", err)
 	}
 	return nil
 }
@@ -382,13 +411,10 @@ func protectedBinary(exe string) bool {
 }
 
 // networkStatus is the last part of `shoo status`.
-func networkStatus(pacURL string, showDNS bool) {
+func networkStatus(pacURL string) {
 	fmt.Println("Network:")
 	cur, _ := proxySetting()
 	fmt.Printf("  %-24s %s\n", "System proxy", pacLine(cur, cur != "", pacURL))
-	if !showDNS {
-		return
-	}
 	adapters, _ := managedAdapters()
 	for _, a := range adapters {
 		line := "DNS not shoo"

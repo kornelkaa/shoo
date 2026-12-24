@@ -229,9 +229,6 @@ func (e *Engine) SetRules(r *Rules) {
 	e.rules.Store(r)
 }
 
-// Rules returns the rules in use.
-func (e *Engine) Rules() *Rules { return e.rules.Load() }
-
 // Match returns the rule that blocks q, or "".
 func (e *Engine) Match(q *Request) string { return e.rules.Load().Match(q) }
 

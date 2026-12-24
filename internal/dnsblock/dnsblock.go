@@ -6,19 +6,18 @@
 // leaves nothing to fall back to.
 //
 // Blocked names get 0.0.0.0 (A), :: (AAAA) or an empty answer (any other
-// type, e.g. the HTTPS records Safari asks for). Every other query, including
-// all of YouTube, is passed unchanged to the network's normal DNS servers.
+// type, e.g. the HTTPS records Safari asks for). Every other query is passed
+// unchanged to the network's normal DNS servers.
 package dnsblock
 
 import (
 	"encoding/binary"
 	"errors"
 	"io"
-	"log"
 	"net"
+	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -45,21 +44,17 @@ const failCooldown = 30 * time.Second
 type Server struct {
 	// Blocked reports whether a name (lowercase, no trailing dot) is blocked.
 	Blocked func(name string) bool
-	// Upstream returns the DNS servers ("ip:53") to forward other queries to.
-	Upstream func() []string
-	Log      *log.Logger
+	// Upstream returns the DNS servers ("ip:53") to forward other queries
+	// to. again is set when none of the ones it returned before answered.
+	Upstream func(again bool) []string
 	// Timeout per upstream server (default 3s).
 	Timeout time.Duration
 
 	// OnBlocked is called with each blocked name (nil: nothing).
 	OnBlocked func(name string)
 
-	blocked atomic.Int64
-	failed  sync.Map // upstream "ip:53" -> time.Time it last failed
+	failed sync.Map // upstream "ip:53" -> time.Time it last failed
 }
-
-// BlockedCount is the number of queries answered with a block so far.
-func (s *Server) BlockedCount() int64 { return s.blocked.Load() }
 
 func (s *Server) timeout() time.Duration {
 	if s.Timeout > 0 {
@@ -130,7 +125,7 @@ func (s *Server) handle(q []byte, network string) []byte {
 		return blockedAnswer(q, qtype, qend)
 	}
 	if name != "" && s.Blocked != nil && s.Blocked(name) {
-		s.blocked.Add(1) // not logged by name: the log would list the sites you visit
+		// Not logged by name: the log would list the sites you visit.
 		if s.OnBlocked != nil {
 			s.OnBlocked(name)
 		}
@@ -144,14 +139,23 @@ func (s *Server) handle(q []byte, network string) []byte {
 }
 
 // forward sends the query unchanged to the upstream servers, in order,
-// until one answers. Servers that failed recently are tried last.
+// until one answers. If none does, the computer may have changed networks, so
+// it asks for the servers again.
 func (s *Server) forward(q []byte, network string) ([]byte, error) {
-	var ups []string
-	if s.Upstream != nil {
-		ups = s.order(s.Upstream())
+	ups := s.Upstream(false)
+	resp, err := s.ask(ups, q, network)
+	if err != nil {
+		if now := s.Upstream(true); !slices.Equal(now, ups) {
+			return s.ask(now, q, network)
+		}
 	}
+	return resp, err
+}
+
+// ask tries each server. Ones that failed recently are tried last.
+func (s *Server) ask(ups []string, q []byte, network string) ([]byte, error) {
 	err := errors.New("no upstream DNS servers")
-	for _, up := range ups {
+	for _, up := range s.order(ups) {
 		var resp []byte
 		resp, err = exchange(network, up, q, s.timeout())
 		if err == nil {

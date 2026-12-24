@@ -96,7 +96,7 @@ func TestTaskSchedulerAcceptsAgentXML(t *testing.T) {
 	}
 	name := agentTask() + "-xml-test" // a name like the real one, with the SID in it
 	dir := t.TempDir()
-	for _, s := range []Settings{{Sites: "strict", StartAtLogin: true}, {Sites: sitesOff, StartAtLogin: false}} {
+	for _, s := range []Settings{{Sites: "strict", StartAtLogin: true}, {Sites: "strict"}} {
 		f := filepath.Join(dir, "task.xml")
 		// A program that exits at once: the triggers fire on registration.
 		x := agentXML(system("whoami.exe"), "127.0.0.1:18899", filepath.Join(dir, "l.log"), sid, s)

@@ -19,7 +19,7 @@ import (
 const notAdminHint = "without sudo; it asks for your password when needed"
 
 // isAdmin reports whether shoo is running with admin rights.
-func isAdmin() bool { return os.Geteuid() == 0 }
+var isAdmin = func() bool { return os.Geteuid() == 0 }
 
 // dataBase is the folder shoo's own folder goes in: ~/Library/Application
 // Support (macOS) or ~/.config (Linux).
@@ -94,6 +94,11 @@ func dnsMain(dir string) error {
 		if dir, err = dataDir(); err != nil {
 			return err
 		}
+	}
+	// The system service writes its log to a file. Keep it from growing
+	// without end.
+	if fi, err := os.Stderr.Stat(); err == nil && fi.Mode().IsRegular() && fi.Size() > maxLogBytes {
+		os.Stderr.Truncate(0)
 	}
 	return runDNS([]string{dir}, os.Stderr)
 }

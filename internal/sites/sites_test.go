@@ -64,7 +64,7 @@ func TestBlocked(t *testing.T) {
 		"badcase.example.net":            true,
 		"example.net":                    false, // parent of a blocked domain is not blocked
 		"apple.com":                      false,
-		"ads.youtube.com":                true, // YouTube's ad host is blocked like any ad domain
+		"ads.youtube.com":                false, // YouTube is left alone
 		"www.youtube.com":                false,
 		"r1---sn-abc.googlevideo.com":    false,
 		"youtubei.googleapis.com":        false,
@@ -86,6 +86,7 @@ func TestPACContents(t *testing.T) {
 	for _, want := range []string{
 		`return "PROXY 127.0.0.1:8899; DIRECT"`, // everything else: through shoo, direct if it's off
 		`"googlevideo.com":1`,                   // never decrypted
+		`"youtube.com":1`,
 		`"accounts.google.com":1`,
 		`"chase.com":1`,
 		`"mybank.example":1`,
@@ -105,7 +106,8 @@ func TestDecrypt(t *testing.T) {
 	l.AddSkip([]string{"mybank.example"})
 	for host, want := range map[string]bool{
 		"www.dictionary.com":          true,
-		"www.youtube.com":             true,
+		"www.youtube.com":             false, // YouTube is left alone
+		"youtubei.googleapis.com":     false,
 		"doubleclick.net":             true,
 		"accounts.google.com":         false,
 		"r1---sn-abc.googlevideo.com": false,
@@ -264,7 +266,8 @@ func TestUpdateMergesListsAndKeepsOldOnFailure(t *testing.T) {
 
 func TestSourcesAndNeedsUpdate(t *testing.T) {
 	dir := t.TempDir()
-	if !needsUpdate(dir, time.Hour) {
+	urls := []string{"https://a.example/list", "https://b.example/list"}
+	if !needsUpdate(dir, time.Hour, urls) {
 		t.Error("missing list should need an update")
 	}
 	if Sources(dir) != nil {
@@ -274,64 +277,16 @@ func TestSourcesAndNeedsUpdate(t *testing.T) {
 	if got := strings.Join(Sources(dir), ","); got != "https://a.example/list,https://b.example/list" {
 		t.Errorf("Sources = %s", got)
 	}
-	if needsUpdate(dir, time.Hour) {
+	if needsUpdate(dir, time.Hour, urls) {
 		t.Error("fresh list should not need an update")
+	}
+	if !needsUpdate(dir, time.Hour, urls[:1]) {
+		t.Error("a list of another level should need an update")
 	}
 	old := time.Now().Add(-8 * 24 * time.Hour)
 	os.Chtimes(filepath.Join(dir, BlocklistFile), old, old)
-	if !needsUpdate(dir, 7*24*time.Hour) {
+	if !needsUpdate(dir, 7*24*time.Hour, urls) {
 		t.Error("8-day-old list should need an update")
-	}
-}
-
-// YouTube's page and API must stay decryptable, or its ad data can't be removed.
-func TestYouTubeNeverSkipped(t *testing.T) {
-	l := NewList(nil, nil)
-	for _, h := range []string{"www.youtube.com", "youtubei.googleapis.com", "m.youtube.com"} {
-		if !l.Decrypt(h) {
-			t.Errorf("%s is on the never-decrypt list", h)
-		}
-	}
-}
-
-func TestYouTubeOff(t *testing.T) {
-	for allowed, want := range map[string]bool{
-		"":                                  false,
-		"needed.example\n":                  false,
-		"youtube.com\n":                     true,
-		"needed.example\nwww.youtube.com\n": true,
-		"ads.youtube.com\n":                 false, // an ad host, not YouTube itself
-	} {
-		dir := t.TempDir()
-		if allowed != "" {
-			os.WriteFile(filepath.Join(dir, AllowFile), []byte(allowed), 0o644)
-		}
-		got, err := YouTubeOff(dir)
-		if err != nil || got != want {
-			t.Errorf("allow.txt %q: %v, %v, want %v", allowed, got, err, want)
-		}
-	}
-}
-
-func TestSetYouTube(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, AllowFile)
-	if err := SetYouTube(dir, true); err != nil {
-		t.Fatal(err) // no allow file yet: nothing to do
-	}
-	if err := SetYouTube(dir, false); err != nil {
-		t.Fatal(err)
-	}
-	if off, _ := YouTubeOff(dir); !off {
-		t.Error("still on after SetYouTube(false)")
-	}
-	os.WriteFile(path, []byte("# mine\nneeded.example\nyoutube.com\n0.0.0.0 www.youtube.com\nads.youtube.com\n"), 0o644)
-	if err := SetYouTube(dir, true); err != nil {
-		t.Fatal(err)
-	}
-	b, _ := os.ReadFile(path)
-	if want := "# mine\nneeded.example\nads.youtube.com\n"; string(b) != want {
-		t.Errorf("allow.txt = %q, want %q", b, want)
 	}
 }
 
@@ -361,17 +316,10 @@ func TestExempt(t *testing.T) {
 	l := NewList([]string{"ads.example", "ads.youtube.com", "youtube.com"}, []string{"needed.example"})
 	for host, want := range map[string]bool{
 		"www.youtube.com": true, "i.ytimg.com": true, "needed.example": true, "cdn.needed.example": true,
-		"ads.example": false, "news.example": false, "ads.youtube.com": false,
+		"ads.example": false, "news.example": false, "ads.youtube.com": true,
 	} {
 		if got := l.Exempt(host); got != want {
 			t.Errorf("Exempt(%q) = %v, want %v", host, got, want)
 		}
-	}
-	// YouTube's ad host is blocked when a list has it; YouTube itself never.
-	if !l.Blocked("ads.youtube.com") || l.Blocked("www.youtube.com") || l.Blocked("youtube.com") {
-		t.Error("only ads.youtube.com should be blocked")
-	}
-	if IsYouTube("ads.youtube.com") || !IsYouTube("m.youtube.com") {
-		t.Error("IsYouTube")
 	}
 }

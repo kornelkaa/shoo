@@ -6,6 +6,7 @@ package main
 
 import (
 	"crypto/sha1"
+	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -23,7 +24,7 @@ const (
 	reopenHint   = "Quit Safari (⌘Q) and open it again."
 	reopenBrief  = "reopen Safari if it doesn't"
 	trustPrompt  = "macOS will ask for your password"
-	stopNote     = "shoo is stopped until `shoo start` (or your next login, if it starts at login).\nMeanwhile YouTube shows ads. Ad domains on other sites stay blocked (DNS keeps running)."
+	stopNote     = "shoo is stopped until `shoo start` (or your next login, if it starts at login).\nMeanwhile some ads show again. Ad domains stay blocked (DNS keeps running)."
 	certStore    = "keychain"
 )
 
@@ -71,20 +72,34 @@ func untrust(dir string) error {
 	if err != nil {
 		return err
 	}
-	// Ignore "not found" errors: the goal is just that it's gone.
-	_ = run("security", "remove-trusted-cert", certPath)
-	_ = run("security", "delete-certificate", "-Z", fmt.Sprintf("%X", sha1.Sum(block.Bytes)), kc)
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return err
+	}
+	// Both fail when there is nothing to remove, which is fine. When the
+	// user cancels, the certificate is still there.
+	if out, err := exec.Command("security", "remove-trusted-cert", certPath).CombinedOutput(); err != nil && !strings.Contains(string(out), "could not be found") {
+		if left, _ := exec.Command("security", "dump-trust-settings").Output(); strings.Contains(string(left), cert.Subject.CommonName) {
+			return fmt.Errorf("the certificate is still trusted: %s", strings.TrimSpace(string(out)))
+		}
+	}
+	hash := fmt.Sprintf("%X", sha1.Sum(block.Bytes))
+	if out, err := exec.Command("security", "delete-certificate", "-Z", hash, kc).CombinedOutput(); err != nil {
+		if left, _ := exec.Command("security", "find-certificate", "-a", "-Z", kc).Output(); strings.Contains(string(left), hash) {
+			return fmt.Errorf("the certificate is still in the keychain: %s", strings.TrimSpace(string(out)))
+		}
+	}
 	return nil
 }
 
-// isTrusted asks macOS (the same check Safari uses) whether a YouTube
+// isTrusted asks macOS (the same check Safari uses) whether a
 // certificate signed by our CA would be accepted.
 func isTrusted(dir string) (bool, error) {
 	ca, err := certs.Load(dir)
 	if err != nil {
 		return false, err
 	}
-	leaf, err := ca.LeafFor("www.youtube.com")
+	leaf, err := ca.LeafFor(trustTestHost)
 	if err != nil {
 		return false, err
 	}
@@ -97,7 +112,7 @@ func isTrusted(dir string) (bool, error) {
 	f.Close()
 	// The exit code is the answer; macOS prints Certificate Transparency
 	// notes even on success, so the output can't be used.
-	err = exec.Command("security", "verify-cert", "-c", f.Name(), "-p", "ssl", "-s", "www.youtube.com", "-q").Run()
+	err = exec.Command("security", "verify-cert", "-c", f.Name(), "-p", "ssl", "-s", trustTestHost, "-q").Run()
 	var exitErr *exec.ExitError
 	if errors.As(err, &exitErr) {
 		return false, nil
@@ -108,16 +123,17 @@ func isTrusted(dir string) (bool, error) {
 // trustNotes adds details to the certificate part of `shoo status`.
 func trustNotes(string) []string { return nil }
 
-// networkServices lists enabled network services (Wi-Fi, Ethernet, ...).
-func networkServices() ([]string, error) {
+// networkServices lists network services (Wi-Fi, Ethernet, ...). all includes
+// the ones that are switched off, which keep their settings.
+func networkServices(all bool) ([]string, error) {
 	out, err := exec.Command("networksetup", "-listallnetworkservices").Output()
 	if err != nil {
 		return nil, err
 	}
 	var svcs []string
 	for i, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		l = strings.TrimSpace(l)
-		if i == 0 || l == "" || strings.HasPrefix(l, "*") { // header line; "*" = disabled
+		l, off := strings.CutPrefix(strings.TrimSpace(l), "*")
+		if i == 0 || l == "" || off && !all { // the first line is a header
 			continue
 		}
 		svcs = append(svcs, l)
@@ -141,7 +157,7 @@ func autoProxy(svc string) (url string, enabled bool) {
 // enabledEverywhere reports whether every network service already uses
 // pacURL, so the sudo step can be skipped.
 func enabledEverywhere(pacURL string) bool {
-	svcs, err := networkServices()
+	svcs, err := networkServices(false)
 	if err != nil || len(svcs) == 0 {
 		return false
 	}
@@ -153,20 +169,33 @@ func enabledEverywhere(pacURL string) bool {
 	return true
 }
 
+// pacBeforePath keeps the PAC addresses `enable -force` replaced.
+func pacBeforePath() string { return filepath.Join(sysDir, "proxy-before.json") }
+
 // enable points every network service at our PAC file. It won't replace a
 // different PAC file the user already has, unless force is set.
 func enable(pacURL string, force bool) error {
-	if os.Geteuid() != 0 {
+	if !isAdmin() {
 		return errors.New("changing network settings needs admin rights: run `sudo shoo enable`")
 	}
-	svcs, err := networkServices()
+	svcs, err := networkServices(false)
 	if err != nil {
 		return err
 	}
+	before := readBefore(pacBeforePath())
 	for _, svc := range svcs {
-		if cur, on := autoProxy(svc); on && !isShooPAC(cur) && !force {
+		cur, on := autoProxy(svc)
+		if on && !isShooPAC(cur) && !force {
 			fmt.Printf("  %-24s skipped: already uses %s (use -force to replace)\n", svc, cur)
 			continue
+		}
+		if !on {
+			delete(before, svc)
+		} else if !isShooPAC(cur) {
+			before[svc] = []string{cur}
+		}
+		if err := writeBefore(pacBeforePath(), before); err != nil {
+			return fmt.Errorf("saving the proxy settings: %w", err)
 		}
 		if err := run("networksetup", "-setautoproxyurl", svc, pacURL); err != nil {
 			return fmt.Errorf("%s: %w", svc, err)
@@ -179,24 +208,38 @@ func enable(pacURL string, force bool) error {
 	return nil
 }
 
-// disable turns the PAC setting off, only where it's ours.
+// disable puts the PAC setting back, only where it's ours.
 func disable(pacURL string) error {
-	if os.Geteuid() != 0 {
+	if !isAdmin() {
 		return errors.New("changing network settings needs admin rights: run `sudo shoo disable`")
 	}
-	svcs, err := networkServices()
+	svcs, err := networkServices(true)
 	if err != nil {
 		return err
 	}
+	before := readBefore(pacBeforePath())
+	var failed []error
 	for _, svc := range svcs {
-		if cur, on := autoProxy(svc); on && isShooPAC(cur) {
-			if err := run("networksetup", "-setautoproxystate", svc, "off"); err != nil {
-				return fmt.Errorf("%s: %w", svc, err)
-			}
-			fmt.Printf("  %-24s off\n", svc)
+		cur, on := autoProxy(svc)
+		if !on || !isShooPAC(cur) {
+			continue
 		}
+		// Setting an address also turns it on.
+		args, now := []string{"-setautoproxystate", svc, "off"}, "off"
+		if old := before[svc]; len(old) > 0 {
+			args, now = []string{"-setautoproxyurl", svc, old[0]}, "back to "+old[0]
+		}
+		if err := run("networksetup", args...); err != nil {
+			failed = append(failed, fmt.Errorf("%s: %w", svc, err))
+			continue
+		}
+		delete(before, svc)
+		fmt.Printf("  %-24s %s\n", svc, now)
 	}
-	return nil
+	if len(failed) > 0 {
+		return errors.Join(failed...)
+	}
+	return writeBefore(pacBeforePath(), nil)
 }
 
 // cmdEnable is `sudo shoo enable [-force] [-dns -data DIR]`.
@@ -224,12 +267,10 @@ func cmdDisable(dir, pacURL string) error {
 func platformCommand(string, string) (bool, error) { return false, nil }
 
 // applyNetwork is setup's last step: the PAC setting on every network
-// service and, with wantDNS, the DNS service. One sudo prompt.
-func applyNetwork(exe, dir, addr, pacURL string, wantDNS bool) error {
+// service and the DNS service. One sudo prompt.
+func applyNetwork(exe, dir, addr, pacURL string) error {
 	needPAC := !enabledEverywhere(pacURL)
-	needDNSOn := wantDNS && !(dnsInstalledFrom(exe) && dnsEverywhere() && dnsAnswers())
-	needDNSOff := !wantDNS && dnsInstalled()
-	if !needPAC && !needDNSOn && !needDNSOff {
+	if !needPAC && dnsInstalledFrom(exe) && dnsEverywhere() && dnsAnswers() {
 		fmt.Println("  already on")
 		return nil
 	}
@@ -238,19 +279,31 @@ func applyNetwork(exe, dir, addr, pacURL string, wantDNS bool) error {
 		fmt.Printf("  note: %s can be changed without a password; installing with install.sh\n"+
 			"  makes it admin-owned, so nothing can swap it before it runs with sudo\n", exe)
 	}
-	args := []string{exe, "enable", "-addr", addr}
-	if wantDNS {
-		args = append(args, "-dns", "-data", dir)
-	}
-	if err := sudoRun(args...); err != nil {
+	if err := sudoRun(exe, "enable", "-addr", addr, "-dns", "-data", dir); err != nil {
 		return fmt.Errorf("turning on the network settings: %w", err)
 	}
-	if needDNSOff {
-		if err := sudoRun(exe, "disable-dns"); err != nil {
-			return fmt.Errorf("removing the DNS service: %w", err)
-		}
+	if note := otherAccountsNote("/Users"); note != "" {
+		fmt.Println(note)
 	}
 	return nil
+}
+
+// otherAccountsNote warns when other people have accounts on this Mac: the
+// proxy setting is for the whole Mac, but only this user trusts the
+// certificate. homes is the folder with everyone's home folder.
+func otherAccountsNote(homes string) string {
+	mine, _ := os.UserHomeDir()
+	entries, _ := os.ReadDir(homes)
+	for _, e := range entries {
+		n := e.Name()
+		if !e.IsDir() || strings.HasPrefix(n, ".") || n == "Shared" || n == "Guest" || n == "Deleted Users" || filepath.Join(homes, n) == mine {
+			continue
+		}
+		return "• Other people have accounts on this Mac. While shoo runs, their browsers\n" +
+			"  show certificate errors. Before they use the Mac, log out (switching\n" +
+			"  users isn't enough) or run `shoo stop`."
+	}
+	return ""
 }
 
 // turnOffNetwork is uninstall's network step.
@@ -299,15 +352,15 @@ func removeProgram(dir string, _ bool, _ int) error {
 
 // networkStatus is the last part of `shoo status`: each network service's
 // proxy and DNS setting.
-func networkStatus(pacURL string, showDNS bool) {
+func networkStatus(pacURL string) {
 	fmt.Println("Network services:")
-	svcs, _ := networkServices()
+	svcs, _ := networkServices(false)
 	for _, svc := range svcs {
 		cur, on := autoProxy(svc)
 		line := pacLine(cur, on, pacURL)
 		if usesShooDNS(svc) {
 			line += ", DNS shoo"
-		} else if showDNS {
+		} else {
 			line += ", DNS not shoo"
 		}
 		fmt.Printf("  %-24s %s\n", svc, line)
@@ -325,9 +378,13 @@ func permissionsText(trusted bool) string {
 		certLine = "• The certificate is already trusted: no password needed for it\n" +
 			"  (unless it's old or expires soon: then it's replaced, which asks once)."
 	}
-	return certLine + "\n" +
+	text := certLine + "\n" +
 		"• Terminal asks for your password (sudo) once, to point macOS's network\n" +
-		"  settings at shoo: websites go through its proxy, and (if blocking other\n" +
-		"  websites) its DNS service answers ad domains with a dead address.\n" +
+		"  settings at shoo: websites go through its proxy, and its DNS service\n" +
+		"  answers ad domains with a dead address.\n" +
 		"• Running in the background needs no password."
+	if note := otherAccountsNote("/Users"); note != "" {
+		text += "\n" + note
+	}
+	return text
 }

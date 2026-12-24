@@ -20,12 +20,6 @@ import (
 	"shoo/internal/sites"
 )
 
-// caConstrained reports whether the saved CA only works for YouTube.
-func caConstrained(dir string) bool {
-	ca, err := certs.Load(dir)
-	return err == nil && certs.Constrained(ca.Cert)
-}
-
 // stableBinary maps a versioned Homebrew path
 // (/opt/homebrew/Cellar/shoo/0.1.0/bin/shoo) to the path that stays the
 // same across `brew upgrade` (/opt/homebrew/opt/shoo/bin/shoo).
@@ -108,9 +102,6 @@ func setup(dir, addr string, addrGiven, yes bool) error {
 	if err := saveSettings(dir, s); err != nil {
 		return err
 	}
-	if err := sites.SetYouTube(dir, s.YouTube); err != nil {
-		return err
-	}
 
 	n := 0
 	step := func(msg string) { n++; fmt.Printf("\n[%d/5] %s\n", n, msg) }
@@ -118,16 +109,21 @@ func setup(dir, addr string, addrGiven, yes bool) error {
 	step("shoo's certificate")
 	_, statCA := os.Stat(filepath.Join(dir, certs.CertFile))
 	replace := ""
-	if ca, err := certs.Load(dir); statCA == nil && err == nil {
-		// Old (YouTube-only, or able to sign for banks and logins) or
-		// about to expire: make a new one.
-		replace = certs.ReplaceReason(ca.Cert, sites.Exclusions(), s.Sites != sitesOff)
+	ca, loadErr := certs.Load(dir)
+	if statCA == nil && loadErr != nil {
+		replace = "it's damaged or its key is missing"
+	} else if loadErr == nil {
+		// Old (able to sign for banks and logins) or about to expire.
+		replace = certs.ReplaceReason(ca.Cert, sites.Exclusions())
 	}
 	switch {
 	case replace != "":
 		fmt.Printf("  replacing the certificate: %s\n", replace)
 		if err := untrust(dir); err != nil {
-			return fmt.Errorf("removing the old certificate: %w", err)
+			if loadErr == nil {
+				return fmt.Errorf("removing the old certificate: %w", err)
+			}
+			fmt.Printf("  note: the old one may still be in the %s: %v\n", certStore, err)
 		}
 		if err := certs.Generate(dir, true, neverDecrypt(dir)); err != nil {
 			return err
@@ -153,30 +149,30 @@ func setup(dir, addr string, addrGiven, yes bool) error {
 		fmt.Println("  trusted")
 	}
 
-	step("Ad-domain lists for other websites")
+	step("Ad-domain lists")
 	_, statErr := os.Stat(filepath.Join(dir, sites.BlocklistFile))
 	switch {
-	case s.Sites == sitesOff:
-		fmt.Println("  off (YouTube only)")
 	case statErr == nil && currentLevel(dir) == s.Sites:
 		fmt.Printf("  %s, already downloaded (refreshed automatically every week)\n", s.Sites)
 	default:
 		fmt.Printf("  downloading %s lists...\n", s.Sites)
 		n, err := sites.Update(context.Background(), dir, sites.Levels[s.Sites])
 		if err != nil {
-			// Not fatal: YouTube blocking works without the lists, and the
-			// background service retries.
+			// Not fatal: the background service retries.
 			fmt.Printf("  could not download (%v); the background service will retry\n", err)
 		} else {
 			fmt.Printf("  %d ad domains\n", n)
 		}
 	}
-	if s.Sites != sitesOff && !cosmetic.Current(dir) {
+	if !cosmetic.Current(dir) {
 		fmt.Println("  downloading filter lists (EasyList, EasyPrivacy, uBlock Origin, Hufilter)...")
-		if n, err := cosmetic.Update(context.Background(), dir); err != nil {
+		if n, failed, err := cosmetic.Update(context.Background(), dir); err != nil {
 			fmt.Printf("  could not download (%v); the background service will retry\n", err)
 		} else {
 			fmt.Printf("  %d rules for hiding ad boxes\n", n)
+			for _, f := range failed {
+				fmt.Printf("  could not download %s; the background service will retry\n", f)
+			}
 		}
 	}
 
@@ -189,13 +185,8 @@ func setup(dir, addr string, addrGiven, yes bool) error {
 		return err
 	}
 
-	wantDNS := s.Sites != sitesOff
-	if wantDNS {
-		step("Point " + osName + " at shoo (YouTube via the proxy, ad domains via DNS)")
-	} else {
-		step("Point " + osName + " at shoo (YouTube via the proxy)")
-	}
-	if err := applyNetwork(exe, dir, addr, pacURL, wantDNS); err != nil {
+	step("Point " + osName + " at shoo (websites via the proxy, ad domains via DNS)")
+	if err := applyNetwork(exe, dir, addr, pacURL); err != nil {
 		return err
 	}
 
@@ -230,7 +221,7 @@ func uninstall(dir, addr, pacURL string, purge bool) error {
 	fmt.Println("Removing the certificate from the " + certStore + "...")
 	if _, err := os.Stat(filepath.Join(dir, certs.CertFile)); err == nil {
 		if err := untrust(dir); err != nil {
-			failed = append(failed, "certificate: run `shoo untrust`")
+			failed = append(failed, fmt.Sprintf("certificate: %v (run `shoo untrust`)", err))
 		}
 	}
 

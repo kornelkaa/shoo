@@ -22,16 +22,15 @@ import (
 
 // Kinds of blocked things.
 const (
-	Domain  = "domain"  // a request to an ad domain (proxy)
-	Script  = "script"  // an ad or tracking script, blocked by URL
-	Image   = "image"   // an ad image or tracking pixel, blocked by URL
-	Other   = "other"   // anything else blocked by URL (fetch, frames, ...)
-	YouTube = "youtube" // a YouTube response with its ad fields removed
-	DNS     = "dns"     // an ad domain lookup answered by the DNS server
+	Domain = "domain" // a request to an ad domain (proxy)
+	Script = "script" // an ad or tracking script, blocked by URL
+	Image  = "image"  // an ad image or tracking pixel, blocked by URL
+	Other  = "other"  // anything else blocked by URL (fetch, frames, ...)
+	DNS    = "dns"    // an ad domain lookup answered by the DNS server
 )
 
 // Kinds lists every kind in display order.
-var Kinds = []string{Domain, Script, Image, Other, YouTube, DNS}
+var Kinds = []string{Domain, Script, Image, Other, DNS}
 
 // Files the proxy and the DNS server keep their counts in. They're separate
 // processes, so each writes only its own file.
@@ -122,7 +121,7 @@ func (r *Recorder) Add(kind, host string) {
 		return
 	}
 	now := r.now()
-	hour := now.Truncate(time.Hour).Unix()
+	hour := StartOfHour(now).Unix()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.d.Total[kind]++
@@ -183,7 +182,13 @@ func (r *Recorder) Save() error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(r.path, b)
+	if err := writeFileAtomic(r.path, b); err != nil {
+		r.mu.Lock()
+		r.dirty = true // try again next time
+		r.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // Run saves the counts every interval, forever.
@@ -284,7 +289,7 @@ func Count(m map[string]int64) int64 {
 // last one is the hour now is in.
 func (d Data) LastHours(now time.Time, n int) []int64 {
 	out := make([]int64, n)
-	cur := now.Truncate(time.Hour)
+	cur := StartOfHour(now)
 	for i := range n {
 		out[n-1-i] = Count(d.Hours[cur.Add(-time.Duration(i)*time.Hour).Unix()])
 	}
@@ -311,6 +316,12 @@ func (d Data) LastDays(now time.Time, n int) []Day {
 		out[i] = Day{Date: day, Count: byDay[day.Format(time.DateOnly)]}
 	}
 	return out
+}
+
+// StartOfHour is when t's hour started on the local clock. (Truncate would
+// give the UTC hour, which is off by half an hour in India.)
+func StartOfHour(t time.Time) time.Time {
+	return t.Add(-time.Duration(t.Minute())*time.Minute - time.Duration(t.Second())*time.Second - time.Duration(t.Nanosecond()))
 }
 
 // StartOfDay is midnight (local) of t's day.

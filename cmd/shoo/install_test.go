@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,13 +22,13 @@ func TestSettings(t *testing.T) {
 	if s := loadSettings(dir); s.Sites != "balanced" {
 		t.Errorf("level from list = %q", s.Sites)
 	}
-	if err := saveSettings(dir, Settings{Sites: sitesOff, StartAtLogin: false}); err != nil {
+	if err := saveSettings(dir, Settings{Sites: "max", StartAtLogin: false}); err != nil {
 		t.Fatal(err)
 	}
-	if s := loadSettings(dir); s.Sites != sitesOff || s.StartAtLogin {
+	if s := loadSettings(dir); s.Sites != "max" || s.StartAtLogin {
 		t.Errorf("saved = %+v", s)
 	}
-	if (Settings{YouTube: true, Sites: "bogus"}).valid() == nil {
+	if (Settings{Sites: "bogus"}).valid() == nil {
 		t.Error("bogus level accepted")
 	}
 }
@@ -129,22 +130,47 @@ func TestStableBinary(t *testing.T) {
 	}
 }
 
-// YouTube on or off comes from the allow file, and both off is refused.
-func TestSettingsYouTube(t *testing.T) {
+// "off" (YouTube only) was a choice in older versions.
+func TestSettingsFromYouTubeOnly(t *testing.T) {
 	dir := t.TempDir()
-	if !loadSettings(dir).YouTube {
-		t.Error("YouTube off by default")
+	os.WriteFile(filepath.Join(dir, settingsFile), []byte(`{"sites":"off","start_at_login":false,"addr":"127.0.0.1:18001"}`), 0o644)
+	if s := loadSettings(dir); s != (Settings{Sites: sites.DefaultLevel, Addr: "127.0.0.1:18001"}) {
+		t.Errorf("settings = %+v", s)
 	}
-	saveSettings(dir, Settings{Sites: sitesOff, StartAtLogin: true})
-	sites.SetYouTube(dir, false)
-	s := loadSettings(dir)
-	if s.YouTube || s.Sites != sitesOff {
-		t.Errorf("after shoo allow youtube.com: %+v", s)
+}
+
+// The weekly refresh and a plain update-lists keep what the user chose.
+func TestListSources(t *testing.T) {
+	dir := t.TempDir()
+	saveSettings(dir, Settings{Sites: "balanced"})
+	if got := listSources(dir); !slices.Equal(got, sites.Levels["balanced"]) {
+		t.Errorf("no list yet: %v", got)
 	}
-	if s.valid() == nil {
-		t.Error("YouTube and other websites both off accepted")
+	list := func(urls []string) {
+		os.WriteFile(filepath.Join(dir, sites.BlocklistFile), []byte("# Source: "+strings.Join(urls, "\n# Source: ")+"\nads.example.com\n"), 0o644)
 	}
-	if (Settings{YouTube: false, Sites: "strict"}).valid() != nil {
-		t.Error("YouTube off with other websites on refused")
+	list(sites.Levels["strict"]) // setup couldn't download the new level
+	if got := listSources(dir); !slices.Equal(got, sites.Levels["balanced"]) {
+		t.Errorf("other level downloaded: %v", got)
+	}
+	own := []string{"https://my.example/list"}
+	list(own)
+	if got := listSources(dir); !slices.Equal(got, own) {
+		t.Errorf("own list: %v", got)
+	}
+}
+
+func TestBeforeFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "new", "before.json")
+	if err := writeBefore(path, map[string][]string{"Wi-Fi": {"9.9.9.9"}, "LAN": nil}); err != nil {
+		t.Fatal(err)
+	}
+	if m := readBefore(path); len(m) != 2 || m["Wi-Fi"][0] != "9.9.9.9" {
+		t.Errorf("read back %v", m)
+	}
+	for range 2 {
+		if err := writeBefore(path, nil); err != nil || fileExists(path) {
+			t.Errorf("nothing to keep: %v", err)
+		}
 	}
 }

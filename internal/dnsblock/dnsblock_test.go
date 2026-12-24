@@ -2,8 +2,6 @@ package dnsblock
 
 import (
 	"context"
-	"io"
-	"log"
 	"net"
 	"strings"
 	"testing"
@@ -50,8 +48,7 @@ func startServer(t *testing.T, upstream string) string {
 	list := sites.NewList([]string{"doubleclick.net", "ads.example.com", "youtube.com"}, []string{"ok.ads.example.com"})
 	s := &Server{
 		Blocked:  list.Blocked,
-		Upstream: func() []string { return []string{upstream} },
-		Log:      log.New(io.Discard, "", 0),
+		Upstream: func(bool) []string { return []string{upstream} },
 		Timeout:  time.Second,
 	}
 	// UDP and TCP on the same port. Windows hands out UDP ports from blocks it
@@ -160,8 +157,7 @@ func TestProbeAlwaysBlocked(t *testing.T) {
 	up, got := fakeUpstream(t)
 	s := &Server{
 		Blocked:  func(string) bool { return false },
-		Upstream: func() []string { return []string{up} },
-		Log:      log.New(io.Discard, "", 0),
+		Upstream: func(bool) []string { return []string{up} },
 	}
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
@@ -190,8 +186,7 @@ func TestDeadUpstreamTriedLast(t *testing.T) {
 	t.Cleanup(func() { silent.Close() })
 	up, _ := fakeUpstream(t)
 	s := &Server{
-		Upstream: func() []string { return []string{silent.LocalAddr().String(), up} },
-		Log:      log.New(io.Discard, "", 0),
+		Upstream: func(bool) []string { return []string{silent.LocalAddr().String(), up} },
 		Timeout:  300 * time.Millisecond,
 	}
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -219,12 +214,46 @@ func TestUpstreams(t *testing.T) {
 		Preferred: func() []string { return []string{"9.9.9.9", "127.0.0.1"} },
 		Lookup:    func() []string { return []string{"192.168.1.1", "9.9.9.9", "::1", "fe80::1", "2001:db8::53"} },
 	}
-	got := strings.Join(u.Servers(), ",")
+	got := strings.Join(u.Servers(false), ",")
 	if got != "9.9.9.9:53,192.168.1.1:53,[2001:db8::53]:53" {
 		t.Errorf("servers = %s", got)
 	}
 	u = &Upstreams{Lookup: func() []string { return []string{"127.0.0.1"} }}
-	if got := strings.Join(u.Servers(), ","); got != "1.1.1.1:53,8.8.8.8:53" {
+	if got := strings.Join(u.Servers(false), ","); got != "1.1.1.1:53,8.8.8.8:53" {
 		t.Errorf("fallback = %s", got)
+	}
+}
+
+// After switching Wi-Fi the old network's DNS servers don't answer: the new
+// ones are looked up at once.
+func TestNewNetwork(t *testing.T) {
+	pc, _ := net.ListenPacket("udp", "127.0.0.1:0")
+	dead := pc.LocalAddr().String()
+	pc.Close()
+	up, _ := fakeUpstream(t)
+	s := &Server{
+		Upstream: func(again bool) []string {
+			if again {
+				return []string{up}
+			}
+			return []string{dead}
+		},
+		Timeout: time.Second,
+	}
+	q := []byte{0xab, 0xcd, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 3, 'w', 'w', 'w', 2, 'h', 'u', 0, 0, 1, 0, 1}
+	if resp := s.handle(q, "udp"); len(resp) < 4 || !net.IP(resp[len(resp)-4:]).Equal(net.IPv4(1, 2, 3, 4)) {
+		t.Errorf("answer = % x", resp)
+	}
+
+	servers := "192.168.1.1"
+	u := &Upstreams{Lookup: func() []string { return []string{servers} }}
+	u.Servers(false)
+	servers = "10.0.0.1"
+	u.looked = u.looked.Add(-lookAgain)
+	if got := u.Servers(false); got[0] != "192.168.1.1:53" {
+		t.Errorf("not cached: %v", got)
+	}
+	if got := u.Servers(true); got[0] != "10.0.0.1:53" {
+		t.Errorf("still the old network's: %v", got)
 	}
 }

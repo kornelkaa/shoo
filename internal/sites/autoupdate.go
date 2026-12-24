@@ -6,12 +6,13 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
 
 // Sources returns the list URLs the current block list was downloaded from,
-// so refreshes keep the level the user picked.
+// which say what level it is.
 func Sources(dir string) []string {
 	f, err := os.Open(filepath.Join(dir, BlocklistFile))
 	if err != nil {
@@ -32,10 +33,10 @@ func Sources(dir string) []string {
 	return urls
 }
 
-// AutoUpdate refreshes the block list when it is older than maxAge, checking
-// once a day. A failed download keeps the old list. Handler.Watch picks up
+// AutoUpdate refreshes the block list when it is older than maxAge or wasn't
+// downloaded from urls() (the level changed), checking once a day. A failed download keeps the old list. Handler.Watch picks up
 // the new file.
-func AutoUpdate(ctx context.Context, dir string, maxAge time.Duration, logger *log.Logger) {
+func AutoUpdate(ctx context.Context, dir string, maxAge time.Duration, urls func() []string, logger *log.Logger) {
 	timer := time.NewTimer(time.Minute) // let the proxy start first
 	defer timer.Stop()
 	for {
@@ -45,12 +46,8 @@ func AutoUpdate(ctx context.Context, dir string, maxAge time.Duration, logger *l
 		case <-timer.C:
 		}
 		next := 24 * time.Hour
-		if needsUpdate(dir, maxAge) {
-			urls := Sources(dir)
-			if len(urls) == 0 {
-				urls = Levels[DefaultLevel]
-			}
-			if n, err := Update(ctx, dir, urls); err != nil {
+		if want := urls(); needsUpdate(dir, maxAge, want) {
+			if n, err := Update(ctx, dir, want); err != nil {
 				logger.Printf("refreshing ad-domain lists failed (keeping the old ones): %v", err)
 				next = retryAfter
 			} else {
@@ -65,7 +62,7 @@ func AutoUpdate(ctx context.Context, dir string, maxAge time.Duration, logger *l
 // say), instead of waiting a whole day.
 const retryAfter = time.Hour
 
-func needsUpdate(dir string, maxAge time.Duration) bool {
+func needsUpdate(dir string, maxAge time.Duration, urls []string) bool {
 	fi, err := os.Stat(filepath.Join(dir, BlocklistFile))
-	return err != nil || time.Since(fi.ModTime()) > maxAge
+	return err != nil || time.Since(fi.ModTime()) > maxAge || !slices.Equal(Sources(dir), urls)
 }

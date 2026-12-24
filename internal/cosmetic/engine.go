@@ -27,8 +27,15 @@ type Engine struct {
 	rules   atomic.Pointer[Rules]
 	version atomic.Int64
 	generic atomic.Pointer[[]byte]
-	sites   sync.Map // host -> []byte (CSS for that site)
+	sites   sync.Map // host -> siteEntry
 	nsites  atomic.Int64
+}
+
+// siteEntry is the CSS for one site and the rules it was made from: one made
+// while SetRules ran may still be from the old rules.
+type siteEntry struct {
+	rules *Rules
+	css   []byte
 }
 
 // maxSites caps the per-site stylesheet cache. Any page can ask for
@@ -59,15 +66,16 @@ func (e *Engine) SetRules(r *Rules) {
 func (e *Engine) Rules() *Rules { return e.rules.Load() }
 
 func (e *Engine) siteCSS(host string) []byte {
-	if v, ok := e.sites.Load(host); ok {
-		return v.([]byte)
+	rules := e.rules.Load()
+	if v, ok := e.sites.Load(host); ok && v.(siteEntry).rules == rules {
+		return v.(siteEntry).css
 	}
-	css := CSS(e.rules.Load().SiteSelectors(host))
+	css := CSS(rules.SiteSelectors(host))
 	if e.nsites.Add(1) > maxSites {
 		e.sites.Clear()
 		e.nsites.Store(1)
 	}
-	e.sites.Store(host, css)
+	e.sites.Store(host, siteEntry{rules, css})
 	return css
 }
 
@@ -104,6 +112,8 @@ func (e *Engine) ServeAsset(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	// The URL changes when the rules do, so browsers may keep it.
 	w.Header().Set("Cache-Control", "public, max-age=604800, immutable")
+	// Pages that only load files other sites offer them (COEP) need this.
+	w.Header().Set("Cross-Origin-Resource-Policy", "cross-origin")
 	w.Write(css)
 }
 

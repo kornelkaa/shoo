@@ -18,7 +18,7 @@ const (
 	reopenHint   = "Close your browser completely and open it again."
 	reopenBrief  = "reopen your browser if it doesn't"
 	trustPrompt  = "adding it to Chrome and Firefox; the system store asks for your password (sudo)"
-	stopNote     = "shoo is stopped until `shoo start` (or your next login, if it starts at login).\nMeanwhile YouTube shows ads. Ad domains on other sites stay blocked (DNS keeps running)."
+	stopNote     = "shoo is stopped until `shoo start` (or your next login, if it starts at login).\nMeanwhile some ads show again. Ad domains stay blocked (DNS keeps running)."
 	certStore    = "trust stores"
 )
 
@@ -80,8 +80,8 @@ func cmdDisable(dir, pacURL string) error {
 }
 
 // applyNetwork is setup's last step: the proxy setting (no password) and,
-// with wantDNS, the DNS service (sudo).
-func applyNetwork(exe, dir, addr, pacURL string, wantDNS bool) error {
+// if it can, the DNS service (sudo).
+func applyNetwork(exe, dir, addr, pacURL string) error {
 	changed := false
 	if !enabledEverywhere(pacURL) {
 		if err := enable(pacURL, false); err != nil {
@@ -90,12 +90,10 @@ func applyNetwork(exe, dir, addr, pacURL string, wantDNS bool) error {
 		changed = true
 	}
 	nm := networkManager()
-	if wantDNS && !nm {
+	if !nm {
 		fmt.Println("  DNS: skipped, it needs NetworkManager (ad domains are still blocked in the proxy)")
 	}
-	needDNSOn := wantDNS && nm && !(dnsInstalledFrom(exe) && dnsEverywhere() && dnsAnswers())
-	needDNSOff := !wantDNS && (dnsInstalled() || fileExists(nmConfPath))
-	if !needDNSOn && !needDNSOff {
+	if !nm || dnsInstalledFrom(exe) && dnsEverywhere() && dnsAnswers() {
 		if !changed {
 			fmt.Println("  already on")
 		}
@@ -106,14 +104,8 @@ func applyNetwork(exe, dir, addr, pacURL string, wantDNS bool) error {
 		fmt.Printf("  note: %s can be changed without a password; installing with install.sh\n"+
 			"  makes it admin-owned, so nothing can swap it before it runs with sudo\n", exe)
 	}
-	if needDNSOn {
-		if err := sudoRun(exe, "enable", "-dns", "-data", dir); err != nil {
-			return fmt.Errorf("turning on the DNS service: %w", err)
-		}
-		return nil
-	}
-	if err := sudoRun(exe, "disable-dns"); err != nil {
-		return fmt.Errorf("removing the DNS service: %w", err)
+	if err := sudoRun(exe, "enable", "-dns", "-data", dir); err != nil {
+		return fmt.Errorf("turning on the DNS service: %w", err)
 	}
 	return nil
 }
@@ -133,7 +125,7 @@ func removeProgram(string, bool, int) error {
 }
 
 // networkStatus is the last part of `shoo status`: the proxy settings and DNS.
-func networkStatus(pacURL string, showDNS bool) {
+func networkStatus(pacURL string) {
 	fmt.Println("Network:")
 	places := proxyPlaces()
 	if len(places) == 0 {
@@ -146,9 +138,9 @@ func networkStatus(pacURL string, showDNS bool) {
 	switch {
 	case dnsEverywhere():
 		fmt.Printf("  %-24s shoo\n", "DNS")
-	case showDNS && !networkManager():
+	case !networkManager():
 		fmt.Printf("  %-24s not shoo (needs NetworkManager)\n", "DNS")
-	case showDNS:
+	default:
 		fmt.Printf("  %-24s not shoo\n", "DNS")
 	}
 }
@@ -165,7 +157,7 @@ func permissionsText(trusted bool) string {
 			"  (unless it's old or expires soon: then it's replaced, which asks once)."
 	}
 	return certLine + "\n" +
-		"• If blocking other websites, sudo is also needed once to install the\n" +
+		"• sudo is also needed once to install the\n" +
 		"  DNS service that answers ad domains with a dead address.\n" +
 		"• The proxy setting (GNOME, KDE) and the background service need no password."
 }

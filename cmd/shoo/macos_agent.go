@@ -51,10 +51,6 @@ func logPath() (string, error) {
 // when started (`shoo start`) and stops at logout.
 func agentPlist(bin, addr, logFile string, s Settings) string {
 	e := html.EscapeString
-	sitesArg := ""
-	if s.Sites == sitesOff {
-		sitesArg = "\n\t\t<string>-sites=false</string>"
-	}
 	atLogin := "<false/>"
 	if s.StartAtLogin {
 		atLogin = "<true/>"
@@ -70,7 +66,9 @@ func agentPlist(bin, addr, logFile string, s Settings) string {
 		<string>` + e(bin) + `</string>
 		<string>run</string>
 		<string>-addr</string>
-		<string>` + e(addr) + `</string>` + sitesArg + `
+		<string>` + e(addr) + `</string>
+		<string>-log</string>
+		<string>` + e(logFile) + `</string>
 	</array>
 	<key>RunAtLoad</key>
 	` + atLogin + `

@@ -52,6 +52,12 @@ type Proxy struct {
 	// Filter reports whether one request (to scheme://host) should be
 	// blocked by URL, e.g. a single ad script on a site (nil: off).
 	Filter func(r *http.Request, scheme, host string) bool
+	// YouTubeOff reports whether YouTube ad blocking is turned off (nil:
+	// on). YouTube is then tunneled untouched, like any never-decrypt site.
+	YouTubeOff func() bool
+	// Pruned is called when ad fields were removed from a YouTube
+	// response (nil: nothing).
+	Pruned func()
 
 	once  sync.Once
 	conns *connListener
@@ -61,6 +67,11 @@ type Proxy struct {
 }
 
 func (p *Proxy) blocked(host string) bool { return p.Blocked != nil && p.Blocked(host) }
+
+// youTubeHandled reports whether host is YouTube and its ads are removed.
+func (p *Proxy) youTubeHandled(host string) bool {
+	return certs.Allowed(host) && (p.YouTubeOff == nil || !p.YouTubeOff())
+}
 
 // shouldDecrypt decides whether a CONNECT to host:443 is decrypted.
 func (p *Proxy) shouldDecrypt(host string) bool {
@@ -75,6 +86,9 @@ func (p *Proxy) shouldDecrypt(host string) bool {
 	}
 	if _, ok := p.rejected.Load(host); ok {
 		return false
+	}
+	if certs.Allowed(host) && !p.youTubeHandled(host) && !p.blocked(host) {
+		return false // YouTube ad blocking is off
 	}
 	if p.Decrypt == nil {
 		return certs.Allowed(host)
@@ -211,6 +225,10 @@ func (p *Proxy) intercept(conn net.Conn, connectHost string) {
 func (p *Proxy) reverseProxy() http.Handler {
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
+			// Send the query exactly as the browser wrote it. ReverseProxy
+			// drops parameters containing ";", which breaks URLs like Google
+			// Fonts' family=Roboto:wght@300;400 (YouTube's text font).
+			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
 			pr.Out.URL.Scheme = "https"
 			pr.Out.URL.Host = pr.In.Host
 			pr.Out.Host = pr.In.Host
@@ -264,7 +282,7 @@ func isPage(r *http.Request) bool {
 
 func (p *Proxy) modifyResponse(resp *http.Response) error {
 	host := hostOnly(resp.Request.Host)
-	if certs.Allowed(host) {
+	if p.youTubeHandled(host) {
 		if err := p.pruneYouTube(resp); err != nil {
 			return err
 		}
@@ -317,6 +335,9 @@ func (p *Proxy) pruneYouTube(resp *http.Response) error {
 	}
 	if n > 0 {
 		p.Log.Printf("%s: removed %d ad fields", path, n)
+		if p.Pruned != nil {
+			p.Pruned()
+		}
 	}
 	setBody(resp, out)
 	return nil

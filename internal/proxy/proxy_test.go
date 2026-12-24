@@ -35,6 +35,10 @@ func setupWithURL(t *testing.T) (*http.Client, *int, string) {
 	gotGzip := new(int)
 	fake := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, ctype := playerJSON, "application/json; charset=UTF-8"
+		if r.URL.Path == "/echo-query" {
+			io.WriteString(w, r.URL.RawQuery)
+			return
+		}
 		if r.URL.Path == "/watch" {
 			body, ctype = watchHTML, "text/html; charset=utf-8"
 		}
@@ -211,5 +215,53 @@ func TestPACNotEmbeddable(t *testing.T) {
 	resp.Body.Close()
 	if resp.Header.Get("X-Content-Type-Options") != "nosniff" || resp.Header.Get("Cross-Origin-Resource-Policy") != "same-origin" {
 		t.Errorf("PAC headers = %v", resp.Header)
+	}
+}
+
+// Semicolons in the query must reach the site: Google Fonts uses them
+// (family=Roboto:wght@300;400), and dropping them left YouTube without its
+// normal Roboto faces, so all its text showed in italic.
+func TestQueryWithSemicolonsKept(t *testing.T) {
+	c, _ := setup(t)
+	q := "family=Roboto:wght@300;400;500;700&family=YouTube+Sans:wght@300..900&display=swap"
+	resp, err := c.Get("https://www.youtube.com/echo-query?" + q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if string(b) != q {
+		t.Fatalf("query changed on the way:\n got %s\nwant %s", b, q)
+	}
+}
+
+// `shoo allow youtube.com` turns YouTube ad blocking off: YouTube is then
+// tunneled untouched, but a blocked ad host under it still isn't.
+func TestYouTubeOffTunnels(t *testing.T) {
+	dir := t.TempDir()
+	if err := certs.Generate(dir, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	ca, err := certs.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := New(ca, prune.Default, log.New(io.Discard, "", 0))
+	off := false
+	p.YouTubeOff = func() bool { return off }
+	p.Blocked = func(h string) bool { return h == "ads.youtube.com" }
+	for _, d := range []func(string) bool{nil, func(string) bool { return true }} {
+		p.Decrypt = d
+		off = false
+		if !p.shouldDecrypt("www.youtube.com") {
+			t.Errorf("Decrypt=%v: YouTube not decrypted while on", d != nil)
+		}
+		off = true
+		if p.shouldDecrypt("www.youtube.com") || p.shouldDecrypt("youtubei.googleapis.com") {
+			t.Errorf("Decrypt=%v: YouTube decrypted while off", d != nil)
+		}
+		if !p.shouldDecrypt("ads.youtube.com") {
+			t.Errorf("Decrypt=%v: blocked ad host not decrypted while off", d != nil)
+		}
 	}
 }

@@ -208,6 +208,12 @@ func isTrusted(dir string) (bool, error) {
 	return err == nil, nil
 }
 
+// trustNotes adds details to the certificate part of `shoo status`.
+func trustNotes(string) []string { return nil }
+
+// platformCommand runs commands only this system has.
+func platformCommand(string, string) (bool, error) { return false, nil }
+
 const internetSettings = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
 
 // proxySetting reads the user's proxy configuration script and whether a
@@ -290,6 +296,14 @@ func cmdEnable(dir, pacURL string, force, dnsOn bool) error {
 	if err != nil {
 		return err
 	}
+	return elevateDNS(exe, dir)
+}
+
+// elevateDNS turns DNS blocking on for the user whose shoo folder is dir.
+func elevateDNS(exe, dir string) error {
+	if err := allowDNSStats(dir); err != nil {
+		return err
+	}
 	return elevate(exe, "enable-dns", "-data", dir)
 }
 
@@ -309,8 +323,15 @@ func cmdDisable(dir, pacURL string) error {
 	return err
 }
 
-// applyNetwork makes the changes setup found were needed.
-func applyNetwork(exe, dir, addr, pacURL string, wantDNS, dnsOn, dnsOff bool) error {
+// applyNetwork is setup's last step: the proxy setting and, with wantDNS, the
+// DNS service (admin rights).
+func applyNetwork(exe, dir, addr, pacURL string, wantDNS bool) error {
+	dnsOn := wantDNS && !(dnsInstalledFrom(exe) && dnsServes(dir) && dnsEverywhere() && dnsAnswers())
+	dnsOff := !wantDNS && dnsServes(dir)
+	if enabledEverywhere(pacURL) && !dnsOn && !dnsOff {
+		fmt.Println("  already on")
+		return nil
+	}
 	if err := enable(pacURL, false); err != nil {
 		return fmt.Errorf("turning on the proxy setting: %w", err)
 	}
@@ -323,7 +344,7 @@ func applyNetwork(exe, dir, addr, pacURL string, wantDNS, dnsOn, dnsOff bool) er
 			"  install.ps1 protects it, so nothing can swap it before it runs as admin\n", exe)
 	}
 	if dnsOn {
-		if err := elevate(exe, "enable-dns", "-data", dir); err != nil {
+		if err := elevateDNS(exe, dir); err != nil {
 			return fmt.Errorf("turning on DNS: %w", err)
 		}
 	}

@@ -2,11 +2,13 @@ package main
 
 import (
 	"encoding/xml"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"shoo/internal/local"
+	"shoo/internal/winacl"
 	"shoo/internal/winnet"
 )
 
@@ -193,5 +195,23 @@ func TestEncodePS(t *testing.T) {
 	// powershell -EncodedCommand wants UTF-16LE, base64.
 	if got := encodePS("hi"); got != "aABpAA==" {
 		t.Errorf("got %s", got)
+	}
+}
+
+// The DNS service may write its counts, but not next to the user's lists.
+func TestAllowDNSStats(t *testing.T) {
+	dir := t.TempDir()
+	if err := allowDNSStats(dir); err != nil {
+		t.Fatal(err)
+	}
+	const localServiceSID = "S-1-5-19"
+	for path, want := range map[string]bool{filepath.Dir(dnsStatsFile(dir)): true, dir: false} {
+		sids, err := winacl.Entries(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := slices.Contains(sids, localServiceSID); got != want {
+			t.Errorf("%s: LocalService has access = %v, want %v", path, got, want)
+		}
 	}
 }

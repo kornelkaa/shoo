@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build darwin
 
 package main
 
@@ -16,6 +16,24 @@ import (
 
 	"shoo/internal/certs"
 )
+
+const (
+	osName       = "macOS"
+	computerName = "Mac"
+	reopenHint   = "Quit Safari (⌘Q) and open it again."
+	reopenBrief  = "reopen Safari if it doesn't"
+	trustPrompt  = "macOS will ask for your password"
+	stopNote     = "shoo is stopped until `shoo start` (or your next login, if it starts at login).\nMeanwhile YouTube shows ads. Ad domains on other sites stay blocked (DNS keeps running)."
+	certStore    = "keychain"
+)
+
+const usageSteps = `  sudo shoo enable [-force] [-dns -data DIR]
+                            turn shoo on in macOS network settings
+                               (-dns: also install the ad-blocking DNS service
+                               for the shoo folder DIR and use it as DNS)
+  sudo shoo disable         turn shoo off in macOS network settings (also DNS)
+  sudo shoo disable-dns     only remove the DNS service and restore DNS
+`
 
 func loginKeychain() (string, error) {
 	home, err := os.UserHomeDir()
@@ -87,6 +105,9 @@ func isTrusted(dir string) (bool, error) {
 	return err == nil, err
 }
 
+// trustNotes adds details to the certificate part of `shoo status`.
+func trustNotes(string) []string { return nil }
+
 // networkServices lists enabled network services (Wi-Fi, Ethernet, ...).
 func networkServices() ([]string, error) {
 	out, err := exec.Command("networksetup", "-listallnetworkservices").Output()
@@ -115,6 +136,21 @@ func autoProxy(svc string) (url string, enabled bool) {
 		}
 	}
 	return url, enabled
+}
+
+// enabledEverywhere reports whether every network service already uses
+// pacURL, so the sudo step can be skipped.
+func enabledEverywhere(pacURL string) bool {
+	svcs, err := networkServices()
+	if err != nil || len(svcs) == 0 {
+		return false
+	}
+	for _, svc := range svcs {
+		if cur, on := autoProxy(svc); !on || cur != pacURL {
+			return false
+		}
+	}
+	return true
 }
 
 // enable points every network service at our PAC file. It won't replace a
@@ -163,45 +199,7 @@ func disable(pacURL string) error {
 	return nil
 }
 
-// What the shared code says on this system.
-const (
-	osName       = "macOS"
-	computerName = "Mac"
-	reopenHint   = "Quit Safari (⌘Q) and open it again."
-	reopenBrief  = "reopen Safari if it doesn't"
-	notAdminHint = "without sudo; it asks for your password when needed"
-	trustPrompt  = "macOS will ask for your password"
-	stopNote     = "shoo is stopped until `shoo start` (or your next login, if it starts at login).\nMeanwhile YouTube shows ads. Ad domains on other sites stay blocked (DNS keeps running)."
-	certStore    = "keychain"
-)
-
-// usageSteps is the part of the help that names system-specific commands.
-const usageSteps = `  sudo shoo enable [-force] [-dns -data DIR]
-                            turn shoo on in macOS network settings
-                               (-dns: also install the ad-blocking DNS service
-                               for the shoo folder DIR and use it as DNS)
-  sudo shoo disable         turn shoo off in macOS network settings (also DNS)
-  sudo shoo disable-dns     only remove the DNS service and restore DNS
-`
-
-// run runs a system tool, showing its output.
-func run(name string, args ...string) error {
-	cmd := exec.Command(name, args...)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	return cmd.Run()
-}
-
-// isAdmin reports whether shoo is running with admin rights.
-func isAdmin() bool { return os.Geteuid() == 0 }
-
-// dataBase is the folder shoo's own folder goes in: ~/Library/Application Support.
-func dataBase() (string, error) { return os.UserConfigDir() }
-
-// attachConsole is only needed on Windows, where the admin step can't share
-// the terminal by itself.
-func attachConsole(int) {}
-
-// cmdEnable is `shoo enable`, which needs sudo here.
+// cmdEnable is `sudo shoo enable [-force] [-dns -data DIR]`.
 func cmdEnable(dir, pacURL string, force, dnsOn bool) error {
 	if err := enable(pacURL, force); err != nil || !dnsOn {
 		return err
@@ -213,7 +211,7 @@ func cmdEnable(dir, pacURL string, force, dnsOn bool) error {
 	return enableDNS(exe, dir)
 }
 
-// cmdDisable is `shoo disable`, which needs sudo here.
+// cmdDisable is `sudo shoo disable`: the proxy setting and DNS.
 func cmdDisable(dir, pacURL string) error {
 	err := disable(pacURL)
 	if dnsErr := disableDNS(dir); err == nil {
@@ -222,8 +220,19 @@ func cmdDisable(dir, pacURL string) error {
 	return err
 }
 
-// applyNetwork makes the changes setup found were needed.
-func applyNetwork(exe, dir, addr, pacURL string, wantDNS, dnsOn, dnsOff bool) error {
+// platformCommand runs commands only this system has.
+func platformCommand(string, string) (bool, error) { return false, nil }
+
+// applyNetwork is setup's last step: the PAC setting on every network
+// service and, with wantDNS, the DNS service. One sudo prompt.
+func applyNetwork(exe, dir, addr, pacURL string, wantDNS bool) error {
+	needPAC := !enabledEverywhere(pacURL)
+	needDNSOn := wantDNS && !(dnsInstalledFrom(exe) && dnsEverywhere() && dnsAnswers())
+	needDNSOff := !wantDNS && dnsInstalled()
+	if !needPAC && !needDNSOn && !needDNSOff {
+		fmt.Println("  already on")
+		return nil
+	}
 	fmt.Println("  changing network settings needs your password (sudo)")
 	if !ownedByRoot(exe) {
 		fmt.Printf("  note: %s can be changed without a password; installing with install.sh\n"+
@@ -236,7 +245,7 @@ func applyNetwork(exe, dir, addr, pacURL string, wantDNS, dnsOn, dnsOff bool) er
 	if err := sudoRun(args...); err != nil {
 		return fmt.Errorf("turning on the network settings: %w", err)
 	}
-	if dnsOff {
+	if needDNSOff {
 		if err := sudoRun(exe, "disable-dns"); err != nil {
 			return fmt.Errorf("removing the DNS service: %w", err)
 		}
@@ -288,7 +297,8 @@ func removeProgram(dir string, _ bool, _ int) error {
 	return nil
 }
 
-// networkStatus is the last part of `shoo status`.
+// networkStatus is the last part of `shoo status`: each network service's
+// proxy and DNS setting.
 func networkStatus(pacURL string, showDNS bool) {
 	fmt.Println("Network services:")
 	svcs, _ := networkServices()
@@ -304,7 +314,7 @@ func networkStatus(pacURL string, showDNS bool) {
 	}
 }
 
-// permissionsText is what setup says it will ask for.
+// permissionsText is the password summary setup shows before it starts.
 func permissionsText(trusted bool) string {
 	certLine := "• macOS asks for your password once, to trust shoo's certificate.\n" +
 		"  With it shoo decrypts websites on this Mac to remove ads and hide ad\n" +
@@ -321,7 +331,3 @@ func permissionsText(trusted bool) string {
 		"  websites) its DNS service answers ad domains with a dead address.\n" +
 		"• Running in the background needs no password."
 }
-
-// chooseAddr is the proxy address setup saves. macOS's proxy setting is the
-// same for everyone on the Mac, so there is one proxy, at the usual address.
-func chooseAddr() (string, error) { return defaultAddr, nil }

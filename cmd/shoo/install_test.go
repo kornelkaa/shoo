@@ -27,7 +27,7 @@ func TestSettings(t *testing.T) {
 	if s := loadSettings(dir); s.Sites != sitesOff || s.StartAtLogin {
 		t.Errorf("saved = %+v", s)
 	}
-	if (Settings{Sites: "bogus"}).valid() == nil {
+	if (Settings{YouTube: true, Sites: "bogus"}).valid() == nil {
 		t.Error("bogus level accepted")
 	}
 }
@@ -112,5 +112,39 @@ func TestDNSBlocksForSeveralUsers(t *testing.T) {
 	}
 	if !dnsBlocks([]*sites.List{strict}, "tracker.example.net") {
 		t.Error("one user: their own list")
+	}
+}
+
+func TestStableBinary(t *testing.T) {
+	cases := map[string]string{
+		"/opt/homebrew/Cellar/shoo/0.1.0/bin/shoo": "/opt/homebrew/opt/shoo/bin/shoo",
+		"/usr/local/Cellar/shoo/1.2.3_1/bin/shoo":  "/usr/local/opt/shoo/bin/shoo",
+		"/opt/homebrew/bin/shoo":                   "/opt/homebrew/bin/shoo",
+		"/Users/me/blockr/shoo":                    "/Users/me/blockr/shoo",
+	}
+	for in, want := range cases {
+		if got := stableBinary(in); got != want {
+			t.Errorf("stableBinary(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// YouTube on or off comes from the allow file, and both off is refused.
+func TestSettingsYouTube(t *testing.T) {
+	dir := t.TempDir()
+	if !loadSettings(dir).YouTube {
+		t.Error("YouTube off by default")
+	}
+	saveSettings(dir, Settings{Sites: sitesOff, StartAtLogin: true})
+	sites.SetYouTube(dir, false)
+	s := loadSettings(dir)
+	if s.YouTube || s.Sites != sitesOff {
+		t.Errorf("after shoo allow youtube.com: %+v", s)
+	}
+	if s.valid() == nil {
+		t.Error("YouTube and other websites both off accepted")
+	}
+	if (Settings{YouTube: false, Sites: "strict"}).valid() != nil {
+		t.Error("YouTube off with other websites on refused")
 	}
 }

@@ -21,7 +21,8 @@ type Upstreams struct {
 	Preferred func() []string
 	// Fallback is used when nothing else is found (default DefaultFallback).
 	Fallback []string
-	// Lookup finds the network's servers (default: ask the system).
+	// Lookup finds the network's servers (default: ask the system,
+	// upstream_darwin.go, upstream_linux.go, upstream_windows.go).
 	Lookup func() []string
 	TTL    time.Duration
 

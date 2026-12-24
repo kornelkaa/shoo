@@ -1,7 +1,8 @@
 package main
 
-// `shoo setup` and `shoo uninstall`: everything needed to turn shoo on or off
-// with one command. The system-specific steps are in macos*.go and *_windows.go.
+// `shoo setup` and `shoo uninstall`: everything needed to turn shoo
+// on or off with one command, including a background service that keeps
+// the proxy running and starts it at login (macos_agent.go, linux_agent.go, agent_windows.go).
 
 import (
 	"context"
@@ -25,6 +26,24 @@ func caConstrained(dir string) bool {
 	return err == nil && certs.Constrained(ca.Cert)
 }
 
+// stableBinary maps a versioned Homebrew path
+// (/opt/homebrew/Cellar/shoo/0.1.0/bin/shoo) to the path that stays the
+// same across `brew upgrade` (/opt/homebrew/opt/shoo/bin/shoo).
+// Other paths are returned unchanged.
+func stableBinary(exe string) string {
+	const cellar = "/Cellar/shoo/"
+	i := strings.Index(exe, cellar)
+	if i < 0 {
+		return exe
+	}
+	rest := exe[i+len(cellar):] // "0.1.0/bin/shoo"
+	j := strings.IndexByte(rest, '/')
+	if j < 0 {
+		return exe
+	}
+	return exe[:i] + "/opt/shoo" + rest[j:]
+}
+
 func proxyAnswers(pacURL string) bool {
 	c := http.Client{Timeout: time.Second}
 	resp, err := c.Get(pacURL)
@@ -34,6 +53,18 @@ func proxyAnswers(pacURL string) bool {
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
 	return resp.StatusCode == http.StatusOK
+}
+
+// waitForProxy waits up to 10 seconds for the background service to answer.
+func waitForProxy(pacURL, logFile string) error {
+	for i := 0; i < 40; i++ {
+		if proxyAnswers(pacURL) {
+			fmt.Printf("  running (log: %s)\n", logFile)
+			return nil
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return fmt.Errorf("the background service didn't start; see %s", logFile)
 }
 
 // setup turns everything on. Unless yes is set (or there is no terminal to
@@ -47,6 +78,8 @@ func setup(dir, addr string, addrGiven, yes bool) error {
 	if err != nil {
 		return err
 	}
+	bin := stableBinary(exe)
+
 	s := loadSettings(dir)
 	if !yes && interactive() {
 		trusted, _ := isTrusted(dir)
@@ -73,6 +106,9 @@ func setup(dir, addr string, addrGiven, yes bool) error {
 	addr = s.Addr
 	pacURL := pacURLFor(addr)
 	if err := saveSettings(dir, s); err != nil {
+		return err
+	}
+	if err := sites.SetYouTube(dir, s.YouTube); err != nil {
 		return err
 	}
 
@@ -149,7 +185,7 @@ func setup(dir, addr string, addrGiven, yes bool) error {
 	} else {
 		step("Background service (runs now; `shoo start` after you log in again)")
 	}
-	if err := installAgent(exe, addr, pacURL, s); err != nil {
+	if err := installAgent(bin, addr, pacURL, s); err != nil {
 		return err
 	}
 
@@ -159,15 +195,8 @@ func setup(dir, addr string, addrGiven, yes bool) error {
 	} else {
 		step("Point " + osName + " at shoo (YouTube via the proxy)")
 	}
-	needPAC := !enabledEverywhere(pacURL)
-	needDNSOn := wantDNS && !(dnsInstalledFrom(exe) && dnsServes(dir) && dnsEverywhere() && dnsAnswers())
-	needDNSOff := !wantDNS && dnsServes(dir)
-	if !needPAC && !needDNSOn && !needDNSOff {
-		fmt.Println("  already on")
-	} else {
-		if err := applyNetwork(exe, dir, addr, pacURL, wantDNS, needDNSOn, needDNSOff); err != nil {
-			return err
-		}
+	if err := applyNetwork(exe, dir, addr, pacURL, wantDNS); err != nil {
+		return err
 	}
 
 	fmt.Println("\nDone. " + reopenHint)
@@ -193,7 +222,7 @@ func uninstall(dir, addr, pacURL string, purge bool) error {
 		failed = append(failed, err.Error())
 	}
 
-	fmt.Println("Turning off the network settings and DNS service...")
+	fmt.Println("Turning off the network settings and DNS service (may ask for permission)...")
 	if err := turnOffNetwork(exe, dir, addr, pacURL); err != nil {
 		failed = append(failed, "network setting: "+err.Error())
 	}
@@ -223,16 +252,4 @@ func uninstall(dir, addr, pacURL string, purge bool) error {
 		fmt.Printf("Your settings and lists are kept in %s (use -purge to delete them).\n", dir)
 	}
 	return nil
-}
-
-// waitForProxy waits for the background service to start answering.
-func waitForProxy(pacURL, logFile string) error {
-	for i := 0; i < 40; i++ {
-		if proxyAnswers(pacURL) {
-			fmt.Printf("  running (log: %s)\n", logFile)
-			return nil
-		}
-		time.Sleep(250 * time.Millisecond)
-	}
-	return fmt.Errorf("the background service didn't start; see %s", logFile)
 }

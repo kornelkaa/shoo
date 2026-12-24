@@ -1,6 +1,6 @@
-// Command shoo removes ads in Safari on macOS and in browsers on Windows. A
-// local proxy (internal/proxy) decrypts websites, removes YouTube's ad data,
-// answers requests to ad domains itself, and hides the boxes ads leave
+// Command shoo removes ads in Safari on macOS and in browsers on Linux and
+// Windows. A local proxy (internal/proxy) decrypts websites, removes
+// YouTube's ad data, answers requests to ad domains itself, and hides the boxes ads leave
 // behind with EasyList's element-hiding rules (internal/cosmetic). A local
 // DNS server (internal/dnsblock) also blocks ad domains for everything that
 // doesn't go through the proxy.
@@ -16,9 +16,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"shoo/internal/certs"
@@ -28,6 +31,7 @@ import (
 	"shoo/internal/proxy"
 	"shoo/internal/prune"
 	"shoo/internal/sites"
+	"shoo/internal/stats"
 	"shoo/internal/ytskip"
 )
 
@@ -51,10 +55,12 @@ Usage:
                                (-yes: no questions, use the saved or default choices)
   shoo uninstall [-purge]   turn everything off (-purge: also delete settings and lists)
   shoo status               show what's set up
+  shoo stats                charts of what was blocked (today, 24 hours, 30 days)
   shoo start / stop         start or stop the background service
 
   shoo block DOMAIN         always block a domain on other websites
   shoo allow DOMAIN         never block a domain (if a site breaks)
+                               (allow youtube.com: turn off YouTube ad blocking)
   shoo skip DOMAIN          never decrypt a site: no ad hiding there, nothing
                                changed (if a site or app breaks)
   shoo update-lists [-level strict|balanced|max]
@@ -169,6 +175,8 @@ func main() {
 		err = dnsMain(dir)
 	case "status":
 		status(dir, *addr, pacURL)
+	case "stats":
+		err = showStats(dir, *addr)
 	case "update-lists":
 		urls, ok := sites.Levels[*level]
 		if *listURLs != "" {
@@ -204,8 +212,11 @@ func main() {
 		}
 		err = runProxy(dir, *addr, *sitesOn, out)
 	default:
-		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
+		var ok bool
+		if ok, err = platformCommand(cmd, dir); !ok {
+			fmt.Fprint(os.Stderr, usage)
+			os.Exit(2)
+		}
 	}
 	if err != nil {
 		log.Fatal(err)
@@ -218,7 +229,17 @@ func addDomain(dir, cmd, arg string) error {
 		return err
 	}
 	if sites.IsYouTube(d) {
-		return fmt.Errorf("%s is part of YouTube, which is handled separately and never blocked", d)
+		if cmd != "allow" {
+			return fmt.Errorf("%s is part of YouTube, which is handled separately and never blocked", d)
+		}
+		if err := sites.AddDomain(dir, sites.AllowFile, d); err != nil {
+			return err
+		}
+		fmt.Printf("YouTube ad blocking is off: YouTube now shows ads. A running proxy picks this up within a minute; %s.\nTo turn it back on, run `shoo setup` or delete the line %s from %s.\n", reopenBrief, d, filepath.Join(dir, sites.AllowFile))
+		if loadSettings(dir).Sites == sitesOff {
+			fmt.Println("Ad blocking on other websites is off too, so shoo now does nothing. Run `shoo setup` to turn one back on.")
+		}
+		return nil
 	}
 	file := sites.BlockFile
 	switch cmd {
@@ -266,6 +287,11 @@ func runProxy(dir, addr string, sitesOn bool, out io.Writer) error {
 	// A backup script in YouTube pages that mutes and skips an ad only if
 	// one still plays.
 	p.Upstream = &ytskip.Transport{Next: p.Upstream, Log: logger}
+	rec := stats.Open(filepath.Join(dir, stats.ProxyFile), logger)
+	go rec.Run(30 * time.Second)
+	saveOnExit(rec)
+	p.Pruned = func() { rec.Add(stats.YouTube, "") }
+	p.YouTubeOff = watchYouTubeOff(dir, logger)
 	// Without -sites only YouTube is decrypted (and only YouTube goes
 	// through the proxy, see proxy.PAC).
 	var handler http.Handler = p
@@ -291,6 +317,7 @@ func runProxy(dir, addr string, sitesOn bool, out io.Writer) error {
 			return err
 		}
 		h := sites.NewHandler(p, addr, list, logger)
+		h.Stats = rec
 		urlRules := netfilter.NewEngine(netRules)
 		if !certs.Constrained(ca.Cert) {
 			p.Decrypt = h.Decrypt
@@ -299,10 +326,11 @@ func runProxy(dir, addr string, sitesOn bool, out io.Writer) error {
 				if h.Exempt(hostOnly(host)) {
 					return false
 				}
-				if urlRules.Match(netfilter.FromHTTP(r, scheme, host)) == "" {
+				req := netfilter.FromHTTP(r, scheme, host)
+				if urlRules.Match(req) == "" {
 					return false
 				}
-				h.CountBlocked()
+				h.CountBlocked(urlKind(req.Type), req.Host)
 				return true
 			}
 		}
@@ -339,6 +367,55 @@ func runProxy(dir, addr string, sitesOn bool, out io.Writer) error {
 	notePID(dir)
 	logger.Printf("shoo %s listening on %s (PAC file: http://%s/proxy.pac)", version, addr, addr)
 	return srv.ListenAndServe()
+}
+
+// watchYouTubeOff returns whether `shoo allow youtube.com` turned YouTube ad
+// blocking off, rechecking the allow file when it changes.
+func watchYouTubeOff(dir string, logger *log.Logger) func() bool {
+	var off atomic.Bool
+	check := func() {
+		v, err := sites.YouTubeOff(dir)
+		if err != nil {
+			logger.Printf("reading allow list: %v", err)
+			return
+		}
+		if off.Swap(v) == v {
+			return
+		}
+		if v {
+			logger.Printf("YouTube ad blocking is off (YouTube is in %s)", sites.AllowFile)
+		} else {
+			logger.Printf("YouTube ad blocking is on again")
+		}
+	}
+	check()
+	go sites.WatchFiles(dir, 30*time.Second, check)
+	return off.Load
+}
+
+// urlKind is the stats kind of a request blocked by URL.
+func urlKind(typ string) string {
+	switch typ {
+	case "script":
+		return stats.Script
+	case "image", "ping":
+		return stats.Image
+	}
+	return stats.Other
+}
+
+// saveOnExit saves the stats when the process is stopped (launchd and
+// systemd send SIGTERM), then exits.
+func saveOnExit(recs ...*stats.Recorder) {
+	c := make(chan os.Signal, 1)
+	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-c
+		for _, rec := range recs {
+			rec.Save()
+		}
+		os.Exit(0)
+	}()
 }
 
 func hostOnly(hostport string) string {

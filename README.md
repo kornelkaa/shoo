@@ -1,9 +1,9 @@
 # shoo
 
-Blocks ads in Safari on macOS and in browsers on Windows, and hides the empty boxes they
-leave behind. A local proxy decrypts the websites you visit, on your computer, and cleans
-them up before the browser shows them. Most of this README describes macOS; see
-[Windows](#windows) for what differs there.
+Blocks ads in Safari on macOS, in Chrome and Firefox on Linux and in browsers on Windows, and
+hides the empty boxes they leave behind. A local proxy decrypts the websites you visit, on
+your computer, and cleans them up before the browser shows them. Most of this README describes
+macOS; see [Linux](#linux) and [Windows](#windows) for what's different there.
 
 - **Ad domains** ([StevenBlack](https://github.com/StevenBlack/hosts) +
   [HaGeZi Pro](https://github.com/hagezi/dns-blocklists), ~280k domains): the proxy answers
@@ -37,7 +37,7 @@ ad domains (any app)   → DNS answers 0.0.0.0
 ```
 
 - **Never decrypted** (`internal/sites/exclusions.txt`): logins
-  (Google, Apple, Microsoft), banks and payments (incl. Hungarian banks), password managers,
+  (Google, Apple, Microsoft), banks (worldwide) and payments, password managers,
   government sites, messaging, email and documents (Outlook, Google Docs/Drive), AWS sign-in,
   Apple services, YouTube's video stream. Add more with
   `shoo skip example.com`. If an app refuses shoo's certificate (some apps only trust their
@@ -62,7 +62,8 @@ In Terminal:
 curl -fsSL https://raw.githubusercontent.com/kornelkaa/shoo/main/install.sh | sh
 ```
 
-This downloads the latest release (one file for Apple Silicon and Intel Macs), checks its
+This downloads the latest release (one file for Apple Silicon and Intel Macs; on Linux the
+amd64 or arm64 build), checks its
 SHA-256 checksum, puts `shoo` in `/usr/local/bin` owned by root (asks for your password; setup
 later runs this file with sudo, so nothing running as you should be able to replace it) and
 starts `shoo setup`. To read the script first: download [install.sh](install.sh), look at it, then run
@@ -77,7 +78,11 @@ go build -o shoo ./cmd/shoo
 
 `setup` asks a few questions first (arrow keys + Enter):
 
-- block ads on other websites: off, balanced, strict (default) or max
+- block YouTube ads (default yes). This can be buggy: sometimes a video won't load or an
+  ad still plays. After a while YouTube may also notice and stop you from watching videos
+  until you turn it off. Turning it off is the same as `shoo allow youtube.com`.
+- block ads on other websites: off, balanced, strict (default) or max (at least one of
+  these two must be on)
 - start automatically at login (default yes; otherwise `shoo start` when you want it)
 - a summary of the two password prompts, and whether to continue
 
@@ -93,13 +98,46 @@ questions). Then it:
 
 Then quit Safari (⌘Q) and open it again. Running `setup` again is safe.
 
+## Linux
+
+The same commands work on Linux distributions with systemd and a GNOME or KDE desktop
+(Ubuntu, Fedora, Debian, Arch, ...). Install `certutil` first, which Chrome and Firefox need
+to trust shoo's certificate: `sudo apt install libnss3-tools` (Debian, Ubuntu),
+`sudo dnf install nss-tools` (Fedora) or `sudo pacman -S nss` (Arch). Then run the install
+command above. `setup` does this:
+
+1. creates the certificate and trusts it in three places: Chrome's certificate database
+   (`~/.pki/nssdb`) and every Firefox profile (no password), and the system store with
+   `update-ca-certificates` or `update-ca-trust` (sudo) for curl and other apps
+2. downloads the lists, as on macOS
+3. installs the background service as a systemd user service
+   (`~/.config/systemd/user/shoo.service`)
+4. sets the automatic proxy URL in GNOME's and KDE's proxy settings (no password; Chrome
+   and Firefox use them by default) and, if blocking other websites, installs the DNS
+   service (`/etc/systemd/system/shoo-dns.service`, sudo). It runs as you, with only the
+   right to open the DNS port, from a root-owned copy of shoo in `/usr/local/libexec/shoo`.
+   NetworkManager sends all lookups to it (`/etc/NetworkManager/conf.d/90-shoo-dns.conf`);
+   `shoo uninstall` deletes that file and DNS is back as it was.
+
+Then close your browser completely and open it again. Files: settings and lists in
+`~/.config/shoo`, the log in `~/.local/state/shoo/shoo.log`, the DNS log in
+`/var/log/shoo-dns.log`.
+
+Limits on Linux: other desktops (Xfce, Sway, ...) need the proxy URL set by hand
+(`shoo status` shows it); without NetworkManager there's no DNS blocking (the proxy still
+blocks ad domains for browsers). A Firefox profile made after setup needs `shoo trust`
+once. Browsers that ignore the desktop's proxy setting (some Flatpak builds, or Firefox set
+to its own proxy settings) aren't cleaned up.
+
 ## Everyday use
 
 ```sh
 shoo status                      # is everything on?
+shoo stats                       # charts: blocked today, last 24 hours, 30 days, by type, top sites
 shoo setup                       # change your choices
 shoo start / shoo stop           # start or stop the background service
 shoo allow example.com           # a site broke: never block it
+shoo allow youtube.com           # turn off YouTube ad blocking (YouTube shows ads again)
 shoo skip example.com            # a site or app broke: never decrypt it
 shoo block ads.example.com       # block something extra
 shoo update-lists -level balanced   # fewer blocked domains if sites break (strict = default, max = most)
@@ -114,9 +152,15 @@ Blocking levels, scored on the
 | `strict` (default) | StevenBlack + HaGeZi Pro | ~280k | 98% |
 | `max` | StevenBlack + HaGeZi Pro++ | ~290k | 98%, blocks more trackers the test doesn't check |
 
-Logs: `~/Library/Logs/shoo.log` (`removed N ad fields` on YouTube, list refreshes, errors) and
+Logs (macOS; see [Linux](#linux) for its paths): `~/Library/Logs/shoo.log` (`removed N ad fields` on YouTube, list refreshes, errors) and
 `/Library/Logs/shoo-dns.log`. Blocked domains aren't logged by name, so the logs don't become
-a record of the sites you visit (`shoo status` shows the count; `shoo-debug` logs them).
+a record of the sites you visit (`shoo-debug` logs them).
+
+Stats (`shoo stats`): the proxy and the DNS server count what they block, by hour and by type,
+in `stats.json` and `stats-dns.json` in shoo's folder (readable only by you). For the "most
+blocked sites" list they also count which ad and tracker sites were blocked, grouped by site
+(`ads.example.com` → `example.com`), never the pages you visit. Hourly and per-site counts are
+kept for 31 days; `shoo uninstall -purge` deletes them.
 
 Limits: ads served from a site's own domain (Facebook, Instagram, Reddit sponsored posts)
 are only hidden where the lists have a rule for them. Rules that need scripts (uBlock's
@@ -159,6 +203,10 @@ depends on its own proxy and certificate settings. What's different:
   account. It can read shoo's lists but not the private key. Its copy of shoo, its log
   (`shoo-dns.log`) and your previous DNS settings are in `%ProgramFiles%\shoo`. Installing
   it asks for admin rights once.
+- **Stats** (`shoo stats`): the DNS service keeps its counts in the `dns-stats` folder inside
+  shoo's folder, the only place there it can write. When several people use shoo, DNS blocks
+  count for all of them, without the site names (DNS can't tell who is asking). Stopping shoo
+  can lose the last 30 seconds of counts.
 - **DNS is set on real Ethernet and Wi-Fi adapters**, for IPv4 and IPv6. VPN and virtual
   machine adapters are left alone, so their private names keep working. An adapter added
   later isn't covered until you run `shoo setup` again; `shoo status` shows which are.
@@ -183,7 +231,8 @@ go build -o shoo-debug ./cmd/shoo-debug
 ./shoo-debug        # stop `shoo run` first; Ctrl+C when done
 ```
 
-Results go to `~/Library/Logs/shoo-debug/<time>/events.log` (on Windows,
+Results go to `~/Library/Logs/shoo-debug/<time>/events.log` (Linux:
+`~/.local/state/shoo-debug/<time>/events.log`, Windows:
 `%LOCALAPPDATA%\shoo\shoo-debug\<time>\events.log`) and stay on your computer.
 `AD-EVENT` lines are the player reporting an ad; `LEAK?` lines are responses that still
 contain ad data after shoo's removal (saved in `responses/`).
@@ -191,19 +240,22 @@ contain ad data after shoo's removal (saved in `responses/`).
 ## Uninstall
 
 ```sh
-shoo uninstall    # turns everything off and removes shoo itself; add -purge to also delete settings and lists
+shoo uninstall                 # turns everything off; add -purge to also delete settings and lists
+sudo rm /usr/local/bin/shoo    # Linux only: removes the command itself
 ```
 
-The command is removed only if install.sh or install.ps1 put it in place (a copy you built
-yourself stays), and only once nobody else on the computer has shoo set up.
+On macOS and Windows `shoo uninstall` also removes the command, but only if install.sh or
+install.ps1 put it in place (a copy you built yourself stays), and only once nobody else on
+the computer has shoo set up.
 
 ## Releasing
 
 `scripts/release.sh 0.5.2` (from `main`, everything committed) runs the tests, builds one
-universal `shoo` for Apple Silicon and Intel and `shoo.exe` for 64-bit Windows, tags `v0.5.2`
-and publishes `shoo-macos.tar.gz`, `shoo-windows-amd64.zip`, `shoo-windows-arm64.zip` and
-their `.sha256` files as a GitHub release. `install.sh` and `install.ps1` always install the
-latest release.
+universal `shoo` for Apple Silicon and Intel and the Linux and Windows builds, tags `v0.5.2`
+and publishes `shoo-macos.tar.gz`, `shoo-linux-{amd64,arm64}.tar.gz`,
+`shoo-windows-{amd64,arm64}.zip` and their `.sha256` files as a GitHub release. CI
+(`.github/workflows/ci.yml`) runs the tests on macOS, Linux and Windows for every pull
+request. `install.sh` and `install.ps1` always install the latest release.
 
 ## Layout
 
@@ -220,18 +272,30 @@ latest release.
   matching (shoo's own code, no uBlock Origin code)
 - `internal/filterlist` – reads list files, skipping `!#if` blocks
 - `internal/sites` – ad-domain list, never-decrypt list, PAC file
+- `internal/stats` – counts of what was blocked, saved every 30 seconds (`shoo stats` draws them)
 - `internal/dnsblock` – the DNS server: 0.0.0.0 for blocked domains, everything else passed on.
   Runs as a system service (`/Library/LaunchDaemons/com.kornelkaa.shoo.dns.plist`) from a
   root-owned copy of shoo in `/Library/Application Support/shoo`; it opens port 53 and then
   switches to your user
 - `internal/local` – keeps shoo's servers reachable only from this computer (loopback addresses)
 - `internal/winacl`, `internal/winnet` – Windows file permissions, network adapters and their DNS settings
-- `cmd/shoo` – CLI and `setup`/`uninstall`. `macos*.go` hold the macOS integration (`security`,
-  `networksetup`, launchd); `*_windows.go` the Windows one (certificate store, proxy setting,
-  scheduled task, DNS service)
+- `cmd/shoo` – CLI, `setup`/`uninstall`/`status` and the background service. macOS
+  integration (`security`, `networksetup`, launchd) is in `macos*.go`; Linux (systemd,
+  `certutil`, `gsettings`/KDE settings, NetworkManager) in `linux*.go`; what those two share
+  in `unix.go`; Windows (certificate store, proxy setting, scheduled task, DNS service) in
+  `*_windows.go`
 - `cmd/shoo-debug` – the proxy plus YouTube recording, for when an ad gets through
 - `install.sh`, `install.ps1` – the installers; `scripts/release.sh` – publishes a release
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+shoo is free software under the [GNU GPL v3](LICENSE), with the additional terms in
+[NOTICE](NOTICE). In short:
+
+- You can use, study, change and share shoo.
+- If you share a changed version, you must publish its source under the same license.
+- You must keep the credit: "Based on shoo by kornelkaa".
+- A fork must use its own name. The name "shoo" and its logo are not licensed for
+  other projects.
+
+Versions released before this change remain available under the MIT license.

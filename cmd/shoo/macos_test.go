@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build darwin
 
 package main
 
@@ -9,20 +9,6 @@ import (
 	"strings"
 	"testing"
 )
-
-func TestStableBinary(t *testing.T) {
-	cases := map[string]string{
-		"/opt/homebrew/Cellar/shoo/0.1.0/bin/shoo": "/opt/homebrew/opt/shoo/bin/shoo",
-		"/usr/local/Cellar/shoo/1.2.3_1/bin/shoo":  "/usr/local/opt/shoo/bin/shoo",
-		"/opt/homebrew/bin/shoo":                   "/opt/homebrew/bin/shoo",
-		"/Users/me/blockr/shoo":                    "/Users/me/blockr/shoo",
-	}
-	for in, want := range cases {
-		if got := stableBinary(in); got != want {
-			t.Errorf("stableBinary(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
 
 func TestAgentPlist(t *testing.T) {
 	p := agentPlist("/Users/me/my <apps>/shoo", "127.0.0.1:8899", "/Users/me/Library/Logs/shoo.log", Settings{Sites: "strict", StartAtLogin: true})

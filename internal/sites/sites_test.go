@@ -87,7 +87,7 @@ func TestPACContents(t *testing.T) {
 		`return "PROXY 127.0.0.1:8899; DIRECT"`, // everything else: through shoo, direct if it's off
 		`"googlevideo.com":1`,                   // never decrypted
 		`"accounts.google.com":1`,
-		`"otpbank.hu":1`,
+		`"chase.com":1`,
 		`"mybank.example":1`,
 		`isPlainHostName(host)`,
 	} {
@@ -110,7 +110,7 @@ func TestDecrypt(t *testing.T) {
 		"accounts.google.com":         false,
 		"r1---sn-abc.googlevideo.com": false,
 		"login.mybank.example":        false,
-		"www.otpbank.hu":              false,
+		"secure.chase.com":            false,
 		"appleid.apple.com":           false,
 	} {
 		if got := l.Decrypt(host); got != want {
@@ -291,6 +291,47 @@ func TestYouTubeNeverSkipped(t *testing.T) {
 		if !l.Decrypt(h) {
 			t.Errorf("%s is on the never-decrypt list", h)
 		}
+	}
+}
+
+func TestYouTubeOff(t *testing.T) {
+	for allowed, want := range map[string]bool{
+		"":                                  false,
+		"needed.example\n":                  false,
+		"youtube.com\n":                     true,
+		"needed.example\nwww.youtube.com\n": true,
+		"ads.youtube.com\n":                 false, // an ad host, not YouTube itself
+	} {
+		dir := t.TempDir()
+		if allowed != "" {
+			os.WriteFile(filepath.Join(dir, AllowFile), []byte(allowed), 0o644)
+		}
+		got, err := YouTubeOff(dir)
+		if err != nil || got != want {
+			t.Errorf("allow.txt %q: %v, %v, want %v", allowed, got, err, want)
+		}
+	}
+}
+
+func TestSetYouTube(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, AllowFile)
+	if err := SetYouTube(dir, true); err != nil {
+		t.Fatal(err) // no allow file yet: nothing to do
+	}
+	if err := SetYouTube(dir, false); err != nil {
+		t.Fatal(err)
+	}
+	if off, _ := YouTubeOff(dir); !off {
+		t.Error("still on after SetYouTube(false)")
+	}
+	os.WriteFile(path, []byte("# mine\nneeded.example\nyoutube.com\n0.0.0.0 www.youtube.com\nads.youtube.com\n"), 0o644)
+	if err := SetYouTube(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(path)
+	if want := "# mine\nneeded.example\nads.youtube.com\n"; string(b) != want {
+		t.Errorf("allow.txt = %q, want %q", b, want)
 	}
 }
 

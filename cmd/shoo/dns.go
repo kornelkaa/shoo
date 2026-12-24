@@ -24,6 +24,7 @@ import (
 
 	"shoo/internal/dnsblock"
 	"shoo/internal/sites"
+	"shoo/internal/stats"
 )
 
 const (
@@ -95,10 +96,29 @@ func runDNS(dirs []string, out io.Writer) error {
 		before, _ := readDNSBefore()
 		return manualServers(before)
 	}}
+	var recs []*stats.Recorder
+	for _, dir := range dirs {
+		file := dnsStatsFile(dir)
+		if !fileExists(filepath.Dir(file)) {
+			continue // set up by an older version: not counted until `shoo setup`
+		}
+		rec := stats.Open(file, logger)
+		go rec.Run(30 * time.Second)
+		recs = append(recs, rec)
+	}
+	saveOnExit(recs...)
 	srv := &dnsblock.Server{
 		Blocked:  blocked,
 		Upstream: ups.Servers,
 		Log:      logger,
+		OnBlocked: func(name string) {
+			if len(dirs) > 1 {
+				name = "" // could be anyone's lookup: count it, but not which site
+			}
+			for _, rec := range recs {
+				rec.Add(stats.DNS, name)
+			}
+		},
 	}
 	logger.Printf("shoo %s DNS on %s for %d user(s), other lookups go to %v", version, dnsAddr, len(dirs), ups.Servers())
 	errc := make(chan error, len(pcs)+len(tls))
@@ -128,6 +148,28 @@ func dnsAnswersAt(addr string) bool {
 	defer cancel()
 	ips, err := r.LookupIP(ctx, "ip4", dnsblock.ProbeName)
 	return err == nil && len(ips) == 1 && ips[0].Equal(net.IPv4zero)
+}
+
+// waitForDNS waits up to 10 seconds for a just-started DNS service.
+func waitForDNS() bool {
+	for i := 0; i < 40; i++ {
+		time.Sleep(250 * time.Millisecond)
+		if dnsAnswers() {
+			return true
+		}
+	}
+	return false
+}
+
+// dnsInstalledFrom reports whether the system service is installed and runs
+// the same shoo binary as exe.
+func dnsInstalledFrom(exe string) bool {
+	if !dnsInstalled() {
+		return false
+	}
+	a, err1 := fileHash(exe)
+	b, err2 := fileHash(dnsBinary())
+	return err1 == nil && err2 == nil && a == b
 }
 
 func fileHash(p string) ([32]byte, error) {

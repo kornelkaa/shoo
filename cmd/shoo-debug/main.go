@@ -4,7 +4,7 @@
 //
 // Use it temporarily in place of `shoo run` (same port), play videos until
 // an ad gets through, then stop it with Ctrl+C. Results are written to
-// shoo-debug/<time>/ in the logs folder and stay on this computer.
+// shoo-debug/<time>/ in the logs folder (see logsDir) and stay on this computer.
 package main
 
 import (
@@ -86,6 +86,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	p.YouTubeOff = list.YouTubeOff
 	h := sites.NewHandler(p, *addr, list, events)
 	h.LogBlocked = true // this debug log stays in its own private folder
 
@@ -99,7 +100,7 @@ func main() {
 		h.ServeHTTP(w, r)
 	})
 
-	fmt.Fprintf(os.Stderr, "\nshoo-debug on %s\nRecording to %s\nPlay YouTube videos in Safari until an ad gets through, then press Ctrl+C.\n\n", *addr, outDir)
+	fmt.Fprintf(os.Stderr, "\nshoo-debug on %s\nRecording to %s\nPlay YouTube videos in your browser until an ad gets through, then press Ctrl+C.\n\n", *addr, outDir)
 	srv := &http.Server{Addr: *addr, Handler: top, ReadHeaderTimeout: 30 * time.Second, ErrorLog: events}
 	log.Fatal(srv.ListenAndServe())
 }

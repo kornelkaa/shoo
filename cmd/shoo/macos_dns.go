@@ -1,10 +1,9 @@
-//go:build !windows
+//go:build darwin
 
 package main
 
-// The macOS side of DNS blocking. The port needs admin rights, so the server
-// runs as a system service (LaunchDaemon). It opens the port as root and then
-// immediately switches to the user who owns shoo's data folder.
+// The DNS server as a macOS system service (LaunchDaemon), and the DNS
+// setting of each network service.
 
 import (
 	"bytes"
@@ -17,7 +16,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -31,69 +29,8 @@ const (
 	dnsLogPath = "/Library/Logs/shoo-dns.log"
 )
 
-// dnsExtraAddrs are further addresses to listen on, none here.
-var dnsExtraAddrs []string
-
-func systemDir() string  { return sysDir }
-func dnsLogFile() string { return dnsLogPath }
-func dnsBinary() string  { return filepath.Join(sysDir, "shoo") }
-
 // dnsInstalled reports whether the DNS system service is installed.
 func dnsInstalled() bool { return fileExists(dnsPlistPath) }
-
-// dnsMain is `shoo dns`.
-func dnsMain(dir string) error { return runDNS([]string{dir}, os.Stderr) }
-
-// dnsServes reports whether the DNS service blocks for the user whose shoo
-// folder is dir. macOS has one DNS service for one user's folder.
-func dnsServes(string) bool { return dnsInstalled() }
-
-// dnsPrivileges runs before the port opens; the function it returns runs
-// after, and gives up root.
-func dnsPrivileges(dir string) (func() error, error) {
-	uid, gid, err := dirOwner(dir)
-	if err != nil {
-		return nil, err
-	}
-	return func() error {
-		if os.Geteuid() == 0 {
-			return dropPrivileges(uid, gid)
-		}
-		return nil
-	}, nil
-}
-
-// dirOwner is the user who owns dir; the DNS server runs as that user.
-func dirOwner(dir string) (uid, gid int, err error) {
-	fi, err := os.Stat(dir)
-	if err != nil {
-		return 0, 0, err
-	}
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return 0, 0, errors.New("can't read the owner of " + dir)
-	}
-	if st.Uid == 0 {
-		return 0, 0, fmt.Errorf("%s belongs to root; it should be in your home folder", dir)
-	}
-	return int(st.Uid), int(st.Gid), nil
-}
-
-func dropPrivileges(uid, gid int) error {
-	if err := syscall.Setgroups([]int{gid}); err != nil {
-		return fmt.Errorf("dropping admin rights: %w", err)
-	}
-	if err := syscall.Setgid(gid); err != nil {
-		return fmt.Errorf("dropping admin rights: %w", err)
-	}
-	if err := syscall.Setuid(uid); err != nil {
-		return fmt.Errorf("dropping admin rights: %w", err)
-	}
-	if syscall.Setuid(0) == nil {
-		return errors.New("dropping admin rights failed")
-	}
-	return nil
-}
 
 func dnsPlist(dir string) string {
 	e := html.EscapeString
@@ -154,17 +91,6 @@ func dnsEverywhere() bool {
 	return true
 }
 
-// dnsInstalledFrom reports whether the system service is installed and runs
-// the same shoo binary as exe.
-func dnsInstalledFrom(exe string) bool {
-	if !dnsInstalled() {
-		return false
-	}
-	a, err1 := fileHash(exe)
-	b, err2 := fileHash(dnsBinary())
-	return err1 == nil && err2 == nil && a == b
-}
-
 // enableDNS (root) installs the DNS system service and points every network
 // service's DNS at it. It only switches DNS once the server answers.
 func enableDNS(exe, dir string) error {
@@ -174,19 +100,7 @@ func enableDNS(exe, dir string) error {
 	if _, _, err := dirOwner(dir); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(sysDir, 0o755); err != nil {
-		return err
-	}
-	// Copy the binary to the root-owned folder, replacing it atomically.
-	src, err := os.ReadFile(exe)
-	if err != nil {
-		return err
-	}
-	tmp := dnsBinary() + ".new"
-	if err := os.WriteFile(tmp, src, 0o755); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, dnsBinary()); err != nil {
+	if err := copyBinary(exe, dnsBinary()); err != nil {
 		return err
 	}
 
@@ -199,6 +113,7 @@ func enableDNS(exe, dir string) error {
 	// (Re)start so a new binary or folder takes effect.
 	exec.Command("launchctl", "bootout", "system/"+dnsLabel).Run()
 	var out []byte
+	var err error
 	for i := 0; i < 10; i++ { // bootout finishes in the background
 		out, err = exec.Command("launchctl", "bootstrap", "system", dnsPlistPath).CombinedOutput()
 		if err == nil {
@@ -209,12 +124,7 @@ func enableDNS(exe, dir string) error {
 	if err != nil {
 		return fmt.Errorf("starting the DNS service: %v: %s", err, strings.TrimSpace(string(out)))
 	}
-	ok := false
-	for i := 0; i < 40 && !ok; i++ {
-		time.Sleep(250 * time.Millisecond)
-		ok = dnsAnswers()
-	}
-	if !ok {
+	if !waitForDNS() {
 		return fmt.Errorf("the DNS service didn't start, so DNS settings were left unchanged; see %s", dnsLogPath)
 	}
 
@@ -276,7 +186,7 @@ func disableDNS(string) error {
 	flushDNSCache()
 	exec.Command("launchctl", "bootout", "system/"+dnsLabel).Run()
 	var failed []string
-	beforeFile := filepath.Join(systemDir(), dnsBeforeFile)
+	beforeFile := filepath.Join(sysDir, dnsBeforeFile)
 	for _, p := range []string{dnsPlistPath, dnsBinary(), beforeFile, beforeFile + ".tmp"} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			failed = append(failed, p)

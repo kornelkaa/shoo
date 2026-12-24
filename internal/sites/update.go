@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -128,6 +129,36 @@ func AddDomain(dir, file, domain string) error {
 		return err
 	}
 	return f.Close()
+}
+
+// SetYouTube turns YouTube ad blocking on or off. Off is a YouTube domain in
+// the allow file (as `shoo allow youtube.com` adds); on removes every
+// YouTube line from it and keeps the rest.
+func SetYouTube(dir string, on bool) error {
+	if !on {
+		return AddDomain(dir, AllowFile, "youtube.com")
+	}
+	path := filepath.Join(dir, AllowFile)
+	b, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var out []string
+	changed := false
+	for _, line := range strings.SplitAfter(string(b), "\n") {
+		if ds, _ := ParseHosts(strings.NewReader(line)); slices.ContainsFunc(ds, IsYouTube) {
+			changed = true
+			continue
+		}
+		out = append(out, line)
+	}
+	if !changed {
+		return nil
+	}
+	return writeFileAtomic(path, []byte(strings.Join(out, "")))
 }
 
 func writeFileAtomic(path string, data []byte) error {

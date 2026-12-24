@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 
+	"shoo/internal/stats"
 	"shoo/internal/winacl"
 	"shoo/internal/winnet"
 )
@@ -52,6 +53,27 @@ func systemDir() string {
 
 func dnsBinary() string  { return filepath.Join(systemDir(), "shoo-dns.exe") }
 func dnsLogFile() string { return filepath.Join(systemDir(), "shoo-dns.log") }
+
+// dnsStatsFile is where the DNS service counts what it blocked, for the user
+// whose shoo folder is dir. It has a folder of its own: the service can write
+// there, but not to the user's lists and settings next to it.
+func dnsStatsFile(dir string) string { return filepath.Join(dir, "dns-stats", stats.DNSFile) }
+
+// allowDNSStats makes dnsStatsFile's folder and lets the DNS service write to
+// it. It runs as the user, not in the admin step, so it can't be tricked into
+// opening up a folder the user has no rights to.
+func allowDNSStats(dir string) error {
+	account, err := winacl.LocalService()
+	if err != nil {
+		return err
+	}
+	folder := filepath.Dir(dnsStatsFile(dir))
+	if err := os.MkdirAll(folder, 0o700); err != nil {
+		return err
+	}
+	// Saving replaces the file, which needs the right to delete the old one.
+	return winacl.Grant(folder, account, winacl.Write|windows.DELETE)
+}
 
 // dnsInstalled reports whether the DNS service has been installed.
 func dnsInstalled() bool { return fileExists(dnsBinary()) }
@@ -198,16 +220,6 @@ func dnsEverywhere() bool {
 		}
 	}
 	return true
-}
-
-// dnsInstalledFrom reports whether the service runs the same shoo as exe.
-func dnsInstalledFrom(exe string) bool {
-	if !dnsInstalled() {
-		return false
-	}
-	a, err1 := fileHash(exe)
-	b, err2 := fileHash(dnsBinary())
-	return err1 == nil && err2 == nil && a == b
 }
 
 // setAdapterDNS changes one adapter's DNS servers. Empty means automatic.
@@ -387,11 +399,7 @@ func enableDNS(exe, dir string) error {
 	if err := installDNSService(exe); err != nil {
 		return fmt.Errorf("starting the DNS service: %w", err)
 	}
-	ok := false
-	for i := 0; i < 40 && !ok; i++ {
-		time.Sleep(250 * time.Millisecond)
-		ok = dnsAnswers()
-	}
+	ok := waitForDNS()
 	before, _ := readDNSBefore()
 	adapters, err := managedAdapters()
 	if err != nil {
@@ -530,6 +538,7 @@ func disableDNS(dir string) error {
 		}
 		if accountErr == nil && filepath.IsAbs(dir) {
 			winacl.Revoke(dir, account)
+			winacl.Revoke(filepath.Dir(dnsStatsFile(dir)), account)
 		}
 		fmt.Println("  DNS service kept: other people on this PC use shoo")
 		return restartDNSService()
@@ -555,7 +564,9 @@ func disableDNS(dir string) error {
 		}
 	}
 	if accountErr == nil && filepath.IsAbs(dir) {
-		winacl.Revoke(dir, account) // only if it's still there
+		// Only if they're still there.
+		winacl.Revoke(dir, account)
+		winacl.Revoke(filepath.Dir(dnsStatsFile(dir)), account)
 	}
 	var failed []string
 	beforeFile := filepath.Join(systemDir(), dnsBeforeFile)

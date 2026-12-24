@@ -36,6 +36,9 @@ func status(dir, addr, pacURL string) {
 	} else {
 		fmt.Println("  NOT trusted (run `shoo trust`)")
 	}
+	for _, l := range trustNotes(dir) {
+		fmt.Println("  " + l)
+	}
 
 	fmt.Printf("Proxy on %s:\n", addr)
 	c := http.Client{Timeout: 2 * time.Second}
@@ -59,6 +62,10 @@ func status(dir, addr, pacURL string) {
 		fmt.Println("  not installed (run `shoo setup`)")
 	}
 
+	if off, _ := sites.YouTubeOff(dir); off {
+		fmt.Println("YouTube:\n  ad blocking off (turn it back on with `shoo setup`)")
+	}
+
 	fmt.Println("Other websites:")
 	if set.Sites == sitesOff {
 		fmt.Println("  off (YouTube only; change with `shoo setup`)")
@@ -79,7 +86,7 @@ func status(dir, addr, pacURL string) {
 	var st sites.Stats
 	if resp, err := c.Get("http://" + addr + "/stats"); err == nil {
 		if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&st) == nil {
-			fmt.Printf("  %d ad requests blocked by the proxy since it started\n", st.Blocked)
+			fmt.Println("  " + statsSummary(loadStats(dir, addr), time.Now()))
 		} else {
 			fmt.Println("  proxy is running YouTube-only (-sites=false)")
 		}

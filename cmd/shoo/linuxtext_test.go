@@ -25,7 +25,7 @@ func TestSdQuote(t *testing.T) {
 func TestAgentUnit(t *testing.T) {
 	u := agentUnit("/home/me/bin/shoo", "127.0.0.1:8899", "/home/me/.local/state/shoo/shoo.log", Settings{Sites: "strict", StartAtLogin: true})
 	for _, want := range []string{
-		"ExecStart=\"/home/me/bin/shoo\" run -addr \"127.0.0.1:8899\"\n",
+		"ExecStart=\"/home/me/bin/shoo\" run -addr \"127.0.0.1:8899\" -log \"/home/me/.local/state/shoo/shoo.log\"\n",
 		"Restart=always\n",
 		"StandardOutput=append:/home/me/.local/state/shoo/shoo.log\n",
 		"WantedBy=default.target\n",
@@ -34,8 +34,8 @@ func TestAgentUnit(t *testing.T) {
 			t.Errorf("unit missing %q\n%s", want, u)
 		}
 	}
-	u = agentUnit("/bin/shoo", "127.0.0.1:8899", "/tmp/y.log", Settings{Sites: sitesOff, StartAtLogin: false})
-	for _, want := range []string{"run -addr \"127.0.0.1:8899\" -sites=false\n", "Restart=no\n"} {
+	u = agentUnit("/bin/shoo", "127.0.0.1:8899", "/tmp/y.log", Settings{Sites: "strict"})
+	for _, want := range []string{"Restart=no\n"} {
 		if !strings.Contains(u, want) {
 			t.Errorf("unit missing %q\n%s", want, u)
 		}

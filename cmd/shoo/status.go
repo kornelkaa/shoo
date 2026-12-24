@@ -19,22 +19,24 @@ import (
 	"shoo/internal/sites"
 )
 
+// trustTestHost is the name on the certificate isTrusted tries out: one that
+// is never on a never-decrypt list.
+const trustTestHost = cosmetic.AssetHost
+
 func status(dir, addr, pacURL string) {
 	fmt.Println("Certificate:")
-	if t, err := isTrusted(dir); err != nil {
-		fmt.Println("  missing:", err)
-	} else if t && caConstrained(dir) {
-		fmt.Println("  trusted, but YouTube only (run `shoo setup` to hide ads on other websites)")
-	} else if t {
-		fmt.Println("  trusted")
-		if ca, err := certs.Load(dir); err == nil {
-			fmt.Printf("  valid until %s\n", ca.Cert.NotAfter.Format("2006-01-02"))
-			if r := certs.ReplaceReason(ca.Cert, sites.Exclusions(), loadSettings(dir).Sites != sitesOff); r != "" {
-				fmt.Printf("  should be replaced (%s): run `shoo setup`\n", r)
-			}
-		}
+	if ca, err := certs.Load(dir); err != nil {
+		fmt.Println("  missing or damaged (run `shoo setup`):", err)
 	} else {
-		fmt.Println("  NOT trusted (run `shoo trust`)")
+		if t, _ := isTrusted(dir); t {
+			fmt.Println("  trusted")
+		} else {
+			fmt.Println("  NOT trusted (run `shoo trust`)")
+		}
+		fmt.Printf("  valid until %s\n", ca.Cert.NotAfter.Format("2006-01-02"))
+		if r := certs.ReplaceReason(ca.Cert, sites.Exclusions()); r != "" {
+			fmt.Printf("  should be replaced (%s): run `shoo setup`\n", r)
+		}
 	}
 	for _, l := range trustNotes(dir) {
 		fmt.Println("  " + l)
@@ -62,14 +64,8 @@ func status(dir, addr, pacURL string) {
 		fmt.Println("  not installed (run `shoo setup`)")
 	}
 
-	if off, _ := sites.YouTubeOff(dir); off {
-		fmt.Println("YouTube:\n  ad blocking off (turn it back on with `shoo setup`)")
-	}
-
-	fmt.Println("Other websites:")
-	if set.Sites == sitesOff {
-		fmt.Println("  off (YouTube only; change with `shoo setup`)")
-	} else if fi, err := os.Stat(filepath.Join(dir, sites.BlocklistFile)); err != nil {
+	fmt.Println("Blocking:")
+	if fi, err := os.Stat(filepath.Join(dir, sites.BlocklistFile)); err != nil {
 		fmt.Println("  no ad-domain list (run `shoo update-lists`)")
 	} else if l, err := sites.Load(dir); err == nil {
 		fmt.Printf("  %d ad domains, list updated %s\n", l.Len(), fi.ModTime().Format("2006-01-02 15:04"))
@@ -87,17 +83,12 @@ func status(dir, addr, pacURL string) {
 	if resp, err := c.Get("http://" + addr + "/stats"); err == nil {
 		if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&st) == nil {
 			fmt.Println("  " + statsSummary(loadStats(dir, addr), time.Now()))
-		} else {
-			fmt.Println("  proxy is running YouTube-only (-sites=false)")
 		}
 		resp.Body.Close()
 	}
 
-	if set.Sites != sitesOff {
-		dnsStatus()
-	}
-
-	networkStatus(pacURL, set.Sites != sitesOff)
+	dnsStatus()
+	networkStatus(pacURL)
 }
 
 // pacLine describes one network setting, for `shoo status`.

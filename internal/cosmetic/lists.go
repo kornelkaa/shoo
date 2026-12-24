@@ -48,54 +48,66 @@ func Load(dir string) (*Rules, error) {
 	return Parse(f)
 }
 
-// Update downloads the lists and saves them in dir. If any download fails,
-// the old file is kept. It returns the number of hiding rules.
-func Update(ctx context.Context, dir string) (int, error) {
+// Update downloads the lists and saves them in dir. A list that can't be
+// downloaded keeps its old copy, so one that disappears doesn't stop the
+// others; failed says which. If none can be, the old file is kept. It returns
+// the number of hiding rules.
+func Update(ctx context.Context, dir string) (n int, failed []string, err error) {
+	old := savedLists(dir)
 	var all strings.Builder
 	for _, u := range Lists {
 		body, err := download(ctx, u)
 		if err != nil {
-			return 0, fmt.Errorf("%s: %w", u, err)
+			failed = append(failed, fmt.Sprintf("%s: %v", u, err))
+			var ok bool
+			if body, ok = old[u]; !ok {
+				continue // not in the file, so Current asks for it again
+			}
 		}
-		fmt.Fprintf(&all, "! Source: %s\n%s\n", u, body)
+		fmt.Fprintf(&all, "! Source: %s\n%s\n", u, strings.TrimRight(body, "\n"))
+	}
+	if len(failed) == len(Lists) {
+		return 0, nil, errors.New(strings.Join(failed, "; "))
 	}
 	r, err := Parse(strings.NewReader(all.String()))
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	if r.Len() < 1000 {
-		return 0, fmt.Errorf("only %d hiding rules; the download looks wrong", r.Len())
+		return 0, nil, fmt.Errorf("only %d hiding rules; the download looks wrong", r.Len())
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	tmp := filepath.Join(dir, ListFile+".tmp")
 	if err := os.WriteFile(tmp, []byte(all.String()), 0o644); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	return r.Len(), os.Rename(tmp, filepath.Join(dir, ListFile))
+	return r.Len(), failed, os.Rename(tmp, filepath.Join(dir, ListFile))
 }
 
 // Current reports whether the saved file in dir has every list in Lists
 // (an update may add lists; then they're downloaded right away instead of
 // at the next weekly refresh).
 func Current(dir string) bool {
-	b, err := os.ReadFile(filepath.Join(dir, ListFile))
-	if err != nil {
-		return false
-	}
-	have := map[string]bool{}
-	for _, l := range strings.Split(string(b), "\n") {
-		if u, ok := strings.CutPrefix(l, "! Source: "); ok {
-			have[strings.TrimSpace(u)] = true
-		}
-	}
+	have := savedLists(dir)
 	for _, u := range Lists {
-		if !have[u] {
+		if _, ok := have[u]; !ok {
 			return false
 		}
 	}
 	return true
+}
+
+// savedLists is each list in the saved file, by address.
+func savedLists(dir string) map[string]string {
+	b, _ := os.ReadFile(filepath.Join(dir, ListFile))
+	out := map[string]string{}
+	for _, part := range strings.Split("\n"+string(b), "\n! Source: ")[1:] {
+		u, body, _ := strings.Cut(part, "\n")
+		out[strings.TrimSpace(u)] = body
+	}
+	return out
 }
 
 func download(ctx context.Context, url string) (string, error) {
@@ -124,8 +136,8 @@ func download(ctx context.Context, url string) (string, error) {
 }
 
 // AutoUpdate refreshes the lists when they are older than maxAge, checking
-// once a day, and calls loaded with the new rules.
-func AutoUpdate(ctx context.Context, dir string, maxAge time.Duration, logger *log.Logger, loaded func(*Rules)) {
+// once a day. The proxy watches the file and picks up the new rules.
+func AutoUpdate(ctx context.Context, dir string, maxAge time.Duration, logger *log.Logger) {
 	timer := time.NewTimer(2 * time.Minute)
 	defer timer.Stop()
 	for {
@@ -137,12 +149,14 @@ func AutoUpdate(ctx context.Context, dir string, maxAge time.Duration, logger *l
 		next := 24 * time.Hour
 		fi, err := os.Stat(filepath.Join(dir, ListFile))
 		if err != nil || time.Since(fi.ModTime()) > maxAge || !Current(dir) {
-			if n, err := Update(ctx, dir); err != nil {
+			if n, failed, err := Update(ctx, dir); err != nil {
 				logger.Printf("refreshing element-hiding lists failed (keeping the old ones): %v", err)
 				next = time.Hour // offline at login, say: don't wait a whole day
-			} else if r, err := Load(dir); err == nil {
-				loaded(r)
+			} else {
 				logger.Printf("refreshed element-hiding lists: %d rules", n)
+				for _, f := range failed {
+					logger.Printf("kept the old copy of a list: %s", f)
+				}
 			}
 		}
 		timer.Reset(next)

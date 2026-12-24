@@ -26,16 +26,28 @@ type Upstreams struct {
 	Lookup func() []string
 	TTL    time.Duration
 
-	mu      sync.Mutex
-	cached  []string
-	expires time.Time
+	mu     sync.Mutex
+	cached []string
+	looked time.Time // when cached was filled
 }
 
-// Servers returns "ip:53" addresses, never this machine's own address.
-func (u *Upstreams) Servers() []string {
+// lookAgain is the shortest time between two lookups: while the computer is
+// offline every query fails, and each would otherwise ask the system.
+const lookAgain = 2 * time.Second
+
+// Servers returns "ip:53" addresses, never this machine's own address. again
+// means the ones returned before don't answer: look them up now.
+func (u *Upstreams) Servers(again bool) []string {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.cached != nil && time.Now().Before(u.expires) {
+	ttl := u.TTL
+	if ttl == 0 {
+		ttl = 30 * time.Second
+	}
+	if again {
+		ttl = min(ttl, lookAgain)
+	}
+	if u.cached != nil && time.Since(u.looked) < ttl {
 		return u.cached
 	}
 	lookup := u.Lookup
@@ -67,10 +79,6 @@ func (u *Upstreams) Servers() []string {
 	if len(out) == 0 {
 		add(fallback)
 	}
-	ttl := u.TTL
-	if ttl == 0 {
-		ttl = 30 * time.Second
-	}
-	u.cached, u.expires = out, time.Now().Add(ttl)
+	u.cached, u.looked = out, time.Now()
 	return out
 }

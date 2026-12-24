@@ -1,15 +1,11 @@
 // Package certs creates and uses the per-machine certificate authority.
 //
-// The proxy decrypts websites (to remove YouTube's ad data and hide ad boxes
-// everywhere), so the CA signs certificates for most site names. Its private
+// The proxy decrypts websites to block ads and hide ad boxes, so the CA signs certificates for most site names. Its private
 // key never leaves this Mac and is readable only by the user. It can't sign
 // for IP addresses or for the never-decrypt sites (banks, logins, Apple...):
 // those are written into the certificate as excluded names, so even a stolen
 // key can't impersonate them. It lasts two years; `shoo setup` replaces it
 // before then.
-//
-// CAs made by older versions were limited to YouTube by a name constraint;
-// Constrained detects those so setup can replace them.
 package certs
 
 import (
@@ -32,10 +28,6 @@ import (
 	"time"
 )
 
-// AllowedDomains are YouTube's page and API domains (and their subdomains),
-// where YouTube's ad data is removed.
-var AllowedDomains = []string{"youtube.com", "youtubei.googleapis.com"}
-
 const (
 	CertFile = "ca.pem"
 	KeyFile  = "ca-key.pem"
@@ -54,17 +46,6 @@ const (
 	// number of made-up subdomains).
 	maxLeaves = 4096
 )
-
-// Allowed reports whether host is YouTube or a subdomain of it.
-func Allowed(host string) bool {
-	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	for _, d := range AllowedDomains {
-		if host == d || strings.HasSuffix(host, "."+d) {
-			return true
-		}
-	}
-	return false
-}
 
 // Generate writes a new CA to dir. It can't sign for the excluded domains or
 // their subdomains. The private key file is readable only by the current
@@ -144,17 +125,13 @@ func excludedName(cert *x509.Certificate, host string) bool {
 }
 
 // ReplaceReason says why setup should replace cert with a new CA, or ""
-// if it's fine. excluded are the never-decrypt sites a CA must exclude;
-// allSites is whether shoo works on other websites (not just YouTube).
-func ReplaceReason(cert *x509.Certificate, excluded []string, allSites bool) string {
+// if it's fine. excluded are the never-decrypt sites a CA must exclude.
+func ReplaceReason(cert *x509.Certificate, excluded []string) string {
 	if time.Until(cert.NotAfter) < RenewBefore {
 		return "it expires " + cert.NotAfter.Format("2006-01-02")
 	}
-	if Constrained(cert) {
-		if allSites {
-			return "it only works for YouTube"
-		}
-		return ""
+	if limited(cert) {
+		return "it's from an old version of shoo"
 	}
 	for _, d := range cleanDomains(excluded) {
 		if !excludedName(cert, d) {
@@ -232,6 +209,9 @@ func Load(dir string) (*Authority, error) {
 	if !ok {
 		return nil, errors.New("CA key is not ECDSA")
 	}
+	if !key.PublicKey.Equal(cert.PublicKey) {
+		return nil, errors.New("the CA's certificate and key don't belong together")
+	}
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -239,9 +219,9 @@ func Load(dir string) (*Authority, error) {
 	return &Authority{Cert: cert, key: key, leafKey: leafKey, cache: map[string]*tls.Certificate{}}, nil
 }
 
-// Constrained reports whether a CA is limited to YouTube (made by an older
-// version of shoo).
-func Constrained(cert *x509.Certificate) bool {
+// limited reports whether a CA only works for a few sites, as the ones made
+// by the first versions of shoo do.
+func limited(cert *x509.Certificate) bool {
 	return len(cert.PermittedDNSDomains) > 0
 }
 
@@ -268,7 +248,7 @@ func (a *Authority) CanSign(host string) bool {
 	}
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	now := time.Now()
-	return !excludedName(a.Cert, host) && now.After(a.Cert.NotBefore) && a.Cert.NotAfter.Sub(now) > stopBefore
+	return !limited(a.Cert) && !excludedName(a.Cert, host) && now.After(a.Cert.NotBefore) && a.Cert.NotAfter.Sub(now) > stopBefore
 }
 
 // LeafFor returns a certificate for host.

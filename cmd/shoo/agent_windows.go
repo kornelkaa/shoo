@@ -70,9 +70,6 @@ func logPath() (string, error) {
 func agentXML(bin, addr, logFile, userSID string, s Settings) string {
 	e := html.EscapeString
 	args := []string{"--headless", bin, "run", "-addr", addr, "-log", logFile}
-	if s.Sites == sitesOff {
-		args = append(args, "-sites=false")
-	}
 	for i, a := range args {
 		args[i] = syscall.EscapeArg(a)
 	}

@@ -39,20 +39,18 @@ var (
 	// Each kind keeps its color everywhere (the order is checked for
 	// color blindness).
 	kindColor = map[string]color{
-		stats.Domain:  {Light: "#2a78d6", Dark: "#3987e5"},
-		stats.Script:  {Light: "#eb6834", Dark: "#d95926"},
-		stats.Image:   {Light: "#1baf7a", Dark: "#199e70"},
-		stats.Other:   {Light: "#eda100", Dark: "#c98500"},
-		stats.YouTube: {Light: "#e87ba4", Dark: "#d55181"},
-		stats.DNS:     {Light: "#008300", Dark: "#008300"},
+		stats.Domain: {Light: "#2a78d6", Dark: "#3987e5"},
+		stats.Script: {Light: "#eb6834", Dark: "#d95926"},
+		stats.Image:  {Light: "#1baf7a", Dark: "#199e70"},
+		stats.Other:  {Light: "#eda100", Dark: "#c98500"},
+		stats.DNS:    {Light: "#008300", Dark: "#008300"},
 	}
 	kindLabel = map[string]string{
-		stats.Domain:  "Ad domains",
-		stats.Script:  "Ad scripts",
-		stats.Image:   "Images & pixels",
-		stats.Other:   "Other requests",
-		stats.YouTube: "YouTube ads",
-		stats.DNS:     "DNS (other apps)",
+		stats.Domain: "Ad domains",
+		stats.Script: "Ad scripts",
+		stats.Image:  "Images & pixels",
+		stats.Other:  "Other requests",
+		stats.DNS:    "DNS (other apps)",
 	}
 )
 
@@ -212,7 +210,7 @@ func hoursChart(hours []int64, now time.Time) string {
 
 	// Hour labels every 6 hours, and "now" under the last column.
 	axis := []rune(strings.Repeat(" ", 2*len(hours)+3))
-	first := now.Truncate(time.Hour).Add(-time.Duration(len(hours)-1) * time.Hour)
+	first := stats.StartOfHour(now).Add(-time.Duration(len(hours)-1) * time.Hour)
 	for i := range len(hours) - 2 {
 		if h := first.Add(time.Duration(i) * time.Hour).Hour(); h%6 == 0 {
 			copy(axis[2*i:], []rune(fmt.Sprintf("%02d", h)))
@@ -342,7 +340,11 @@ func hbar(v, hi int64, width int, c color) string {
 
 // byType is one stacked bar of the whole week, then a row per kind.
 func byType(m map[string]int64) string {
-	total := stats.Count(m)
+	// Not stats.Count: older versions also counted kinds that are gone now.
+	var total int64
+	for _, k := range stats.Kinds {
+		total += m[k]
+	}
 	var b strings.Builder
 	if total == 0 {
 		return text2.Render("  nothing blocked in the last 7 days")

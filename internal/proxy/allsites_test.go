@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -13,11 +14,11 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"shoo/internal/certs"
 	"shoo/internal/cosmetic"
 	"shoo/internal/netfilter"
-	"shoo/internal/prune"
 )
 
 // setupAllSites runs the proxy the way shoo does now: every site decrypted,
@@ -33,9 +34,6 @@ func setupAllSites(t *testing.T) (*http.Client, *atomic.Int64) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Content-Security-Policy", "default-src 'self'")
 			io.WriteString(w, "<!doctype html><html><head><title>t</title></head><body>hi</body></html>")
-		case "/youtubei/v1/player":
-			w.Header().Set("Content-Type", "application/json")
-			io.WriteString(w, playerJSON)
 		default:
 			w.Header().Set("Content-Type", "application/javascript")
 			io.WriteString(w, "var x=1;")
@@ -55,7 +53,7 @@ func setupAllSites(t *testing.T) (*http.Client, *atomic.Int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := New(ca, prune.Default, log.New(io.Discard, "", 0))
+	p := New(ca, log.New(io.Discard, "", 0))
 	p.Decrypt = func(host string) bool { return host != "bank.example" }
 	p.Blocked = func(host string) bool { return strings.HasSuffix(host, "ads.example") }
 	p.Cosmetic = cosmetic.NewEngine(rules)
@@ -143,14 +141,6 @@ func TestAdDomainsAnsweredByProxy(t *testing.T) {
 	}
 }
 
-func TestYouTubeStillPruned(t *testing.T) {
-	c, _ := setupAllSites(t)
-	_, body := fetch(t, c, "https://www.youtube.com/youtubei/v1/player", false)
-	if strings.Contains(body, "adPlacements") || !strings.Contains(body, "videoDetails") {
-		t.Errorf("player = %q", body)
-	}
-}
-
 func TestShouldDecrypt(t *testing.T) {
 	dir := t.TempDir()
 	if err := certs.Generate(dir, false, []string{"paypal.com"}); err != nil {
@@ -179,14 +169,87 @@ func TestShouldDecrypt(t *testing.T) {
 			t.Errorf("shouldDecrypt(%q) = %v, want %v", host, got, want)
 		}
 	}
-	p.rejected.Store("www.example.com", 0)
+	p.rejected.Store("www.example.com", time.Now())
 	if p.shouldDecrypt("www.example.com") {
 		t.Error("a host whose app refused our certificate must be tunneled")
 	}
-	// Without Decrypt: YouTube only, as before.
-	q := &Proxy{CA: ca}
-	if !q.shouldDecrypt("www.youtube.com") || q.shouldDecrypt("www.example.com") {
-		t.Error("default should be YouTube only")
+	p.rejected.Store("www.example.com", time.Now().Add(-2*retryRefused))
+	if !p.shouldDecrypt("www.example.com") {
+		t.Error("a refusal should be forgotten after a while")
+	}
+}
+
+// Browsers open few connections to a proxy, so they need HTTP/2 to load many
+// files at once. A refused request must not end the others.
+func TestHTTP2ToBrowser(t *testing.T) {
+	c, _ := setupAllSites(t)
+	c.Transport.(*http.Transport).ForceAttemptHTTP2 = true
+	resp, body := fetch(t, c, "https://www.example.com/page", true)
+	if resp.ProtoMajor != 2 || !strings.Contains(body, "g.css") {
+		t.Errorf("%s %q", resp.Proto, body)
+	}
+	if resp, err := c.Get("https://www.example.com/ads/banner.js"); err == nil {
+		resp.Body.Close()
+		t.Error("ad script loaded")
+	}
+	if resp, _ := fetch(t, c, "https://www.example.com/app.js", false); resp.StatusCode != 200 {
+		t.Errorf("after a refused request: %d", resp.StatusCode)
+	}
+}
+
+// WebSockets use HTTP/1.1 also when the browser speaks HTTP/2.
+func TestWebSocketUpgrade(t *testing.T) {
+	site := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+		line, _ := rw.ReadString('\n')
+		io.WriteString(conn, "echo "+line)
+	}))
+	defer site.Close()
+	dir := t.TempDir()
+	if err := certs.Generate(dir, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	ca, err := certs.Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := New(ca, log.New(io.Discard, "", 0))
+	p.Decrypt = func(string) bool { return true }
+	up := p.Upstream.(*http.Transport)
+	up.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // test only: fake server cert
+	up.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", site.Listener.Addr().String())
+	}
+	ps := httptest.NewServer(p)
+	defer ps.Close()
+
+	raw, err := net.Dial("tcp", ps.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	raw.SetDeadline(time.Now().Add(10 * time.Second))
+	io.WriteString(raw, "CONNECT www.example.com:443 HTTP/1.1\r\nHost: www.example.com:443\r\n\r\n")
+	if resp, err := http.ReadResponse(bufio.NewReader(raw), nil); err != nil || resp.StatusCode != 200 {
+		t.Fatal(resp, err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(ca.Cert)
+	conn := tls.Client(raw, &tls.Config{ServerName: "www.example.com", RootCAs: pool, NextProtos: []string{"http/1.1"}})
+	io.WriteString(conn, "GET /ws HTTP/1.1\r\nHost: www.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatal(resp, err)
+	}
+	io.WriteString(conn, "hi\n")
+	if l, err := br.ReadString('\n'); l != "echo hi\n" {
+		t.Errorf("got %q, %v", l, err)
 	}
 }
 

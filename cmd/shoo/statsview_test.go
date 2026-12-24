@@ -21,7 +21,7 @@ func sampleStats(now time.Time) stats.Data {
 		Days:  map[string]map[string]int64{},
 	}
 	sites := []string{"doubleclick.net", "google-analytics.com", "googlesyndication.com", "facebook.net", "criteo.com", "amazon-adsystem.com", "scorecardresearch.com", "taboola.com", "hotjar.com", "adnxs.com", "rubiconproject.com"}
-	weights := map[string]int64{stats.Domain: 60, stats.Script: 22, stats.Image: 12, stats.Other: 5, stats.YouTube: 1, stats.DNS: 3}
+	weights := map[string]int64{stats.Domain: 60, stats.Script: 22, stats.Image: 12, stats.Other: 5, "youtube": 1 /* from an older version */, stats.DNS: 3}
 	for h := now.Truncate(time.Hour).AddDate(0, 0, -30); !h.After(now); h = h.Add(time.Hour) {
 		busy := int64(0)
 		if hr := h.Hour(); hr >= 8 && hr <= 23 {

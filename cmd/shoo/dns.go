@@ -3,7 +3,7 @@ package main
 // DNS blocking for other websites. Refusing ad domains in the proxy isn't
 // enough: the system then connects to them directly. So a small DNS server
 // (internal/dnsblock) answers 0.0.0.0 for ad domains and passes every other
-// lookup, YouTube included, to the network's normal DNS servers. It keeps
+// lookup to the network's normal DNS servers. It keeps
 // running when the proxy is stopped, so DNS never depends on the proxy.
 
 import (
@@ -76,7 +76,7 @@ func runDNS(dirs []string, out io.Writer) error {
 	lists := make([]atomic.Pointer[sites.List], len(dirs))
 	for i, dir := range dirs {
 		lists[i].Store(loadOrEmpty(dir, logger))
-		go sites.WatchFiles(dir, 30*time.Second, func() {
+		go sites.WatchFiles(sites.ListFiles(dir), 30*time.Second, func() {
 			l := loadOrEmpty(dir, logger)
 			lists[i].Store(l)
 			logger.Printf("block list reloaded: %d domains", l.Len())
@@ -93,7 +93,7 @@ func runDNS(dirs []string, out io.Writer) error {
 	// Read again on every refresh: on a first install, enableDNS saves the
 	// previous settings only after this server has started.
 	ups := &dnsblock.Upstreams{Preferred: func() []string {
-		before, _ := readDNSBefore()
+		before := readBefore(dnsBeforePath())
 		return manualServers(before)
 	}}
 	var recs []*stats.Recorder
@@ -110,7 +110,6 @@ func runDNS(dirs []string, out io.Writer) error {
 	srv := &dnsblock.Server{
 		Blocked:  blocked,
 		Upstream: ups.Servers,
-		Log:      logger,
 		OnBlocked: func(name string) {
 			if len(dirs) > 1 {
 				name = "" // could be anyone's lookup: count it, but not which site
@@ -120,7 +119,7 @@ func runDNS(dirs []string, out io.Writer) error {
 			}
 		},
 	}
-	logger.Printf("shoo %s DNS on %s for %d user(s), other lookups go to %v", version, dnsAddr, len(dirs), ups.Servers())
+	logger.Printf("shoo %s DNS on %s for %d user(s), other lookups go to %v", version, dnsAddr, len(dirs), ups.Servers(false))
 	errc := make(chan error, len(pcs)+len(tls))
 	for _, pc := range pcs {
 		go func() { errc <- srv.ServeUDP(pc) }()
@@ -151,7 +150,7 @@ func dnsAnswersAt(addr string) bool {
 }
 
 // waitForDNS waits up to 10 seconds for a just-started DNS service.
-func waitForDNS() bool {
+var waitForDNS = func() bool {
 	for i := 0; i < 40; i++ {
 		time.Sleep(250 * time.Millisecond)
 		if dnsAnswers() {
@@ -180,22 +179,31 @@ func fileHash(p string) ([32]byte, error) {
 	return sha256.Sum256(b), nil
 }
 
-// readDNSBefore returns each network service's DNS servers from before
-// shoo (empty list: automatic).
-func readDNSBefore() (map[string][]string, error) {
+func dnsBeforePath() string { return filepath.Join(systemDir(), dnsBeforeFile) }
+
+// readBefore reads settings from before shoo, saved by writeBefore: each
+// network service's DNS servers (empty list: automatic) or PAC address.
+func readBefore(path string) map[string][]string {
 	m := map[string][]string{}
-	b, err := os.ReadFile(filepath.Join(systemDir(), dnsBeforeFile))
-	if err != nil {
-		return m, err
+	if b, err := os.ReadFile(path); err == nil {
+		json.Unmarshal(b, &m)
 	}
-	return m, json.Unmarshal(b, &m)
+	return m
 }
 
-// writeDNSBefore saves what readDNSBefore reads. It replaces the file in one
-// step, so a crash can't leave half of it.
-func writeDNSBefore(m map[string][]string) error {
+// writeBefore saves m, or deletes the file if there is nothing to keep. It
+// replaces the file in one step, so a crash can't leave half of it.
+func writeBefore(path string, m map[string][]string) error {
+	if len(m) == 0 {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
 	b, _ := json.MarshalIndent(m, "", "  ")
-	path := filepath.Join(systemDir(), dnsBeforeFile)
 	if err := os.WriteFile(path+".tmp", b, 0o644); err != nil {
 		return err
 	}

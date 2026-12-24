@@ -1,7 +1,6 @@
 // Command shoo removes ads in Safari on macOS and in browsers on Linux and
-// Windows. A local proxy (internal/proxy) decrypts websites, removes
-// YouTube's ad data, answers requests to ad domains itself, and hides the boxes ads leave
-// behind with EasyList's element-hiding rules (internal/cosmetic). A local
+// Windows. A local proxy (internal/proxy) decrypts websites, answers requests
+// to ad domains itself, and hides the boxes ads leave behind with EasyList's element-hiding rules (internal/cosmetic). A local
 // DNS server (internal/dnsblock) also blocks ad domains for everything that
 // doesn't go through the proxy.
 package main
@@ -20,7 +19,6 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -29,18 +27,16 @@ import (
 	"shoo/internal/local"
 	"shoo/internal/netfilter"
 	"shoo/internal/proxy"
-	"shoo/internal/prune"
 	"shoo/internal/sites"
 	"shoo/internal/stats"
-	"shoo/internal/ytskip"
 )
 
 const defaultAddr = "127.0.0.1:8899"
 
 // pacVersion is part of the PAC file's address. Systems keep using a PAC
 // file they already downloaded until its address changes, so this goes up
-// whenever the PAC file's routing changes (2: every site through the proxy).
-const pacVersion = "2"
+// whenever the PAC file's routing changes (3: YouTube goes direct).
+const pacVersion = "3"
 
 // pacURLFor is the address of the PAC file served by the proxy at addr.
 func pacURLFor(addr string) string { return "http://" + addr + "/proxy.pac?v=" + pacVersion }
@@ -60,18 +56,18 @@ Usage:
 
   shoo block DOMAIN         always block a domain on other websites
   shoo allow DOMAIN         never block a domain (if a site breaks)
-                               (allow youtube.com: turn off YouTube ad blocking)
   shoo skip DOMAIN          never decrypt a site: no ad hiding there, nothing
                                changed (if a site or app breaks)
   shoo update-lists [-level strict|balanced|max]
                                download ad-domain lists now (also refreshed weekly)
-                               (strict = default; balanced if sites break; max = most blocking)
+                               (balanced if sites break; max = most blocking;
+                               without -level: the level you use now)
   shoo version
 
 Individual steps (setup does these for you):
   shoo init-ca [-force]     create this ` + computerName + `'s certificate
   shoo trust                trust the certificate (asks for your password)
-  shoo run [-sites=false]   start the proxy (-sites=false: YouTube only)
+  shoo run                  start the proxy
 ` + usageSteps + `  shoo untrust              remove the certificate from the ` + certStore + `
 
 All commands accept -addr (default: the address setup chose, or ` + defaultAddr + `).
@@ -86,8 +82,8 @@ func main() {
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	addr := fs.String("addr", "", "proxy listen address (loopback only; default: the one setup chose)")
 	force := fs.Bool("force", false, "init-ca: replace existing CA; enable: replace another PAC setting")
-	sitesOn := fs.Bool("sites", true, "run: also block ad domains on other websites")
-	level := fs.String("level", sites.DefaultLevel, "update-lists: strict, balanced or max")
+	sitesOn := fs.Bool("sites", true, "internal: background services from older versions pass -sites=false")
+	level := fs.String("level", "", "update-lists: strict, balanced or max (default: the level you use now)")
 	listURLs := fs.String("url", "", "update-lists: comma-separated list URLs (instead of -level)")
 	purge := fs.Bool("purge", false, "uninstall: also delete settings, lists and the log")
 	yes := fs.Bool("yes", false, "setup: don't ask questions")
@@ -178,23 +174,7 @@ func main() {
 	case "stats":
 		err = showStats(dir, *addr)
 	case "update-lists":
-		urls, ok := sites.Levels[*level]
-		if *listURLs != "" {
-			urls, ok = strings.Split(*listURLs, ","), true
-		}
-		if !ok {
-			log.Fatalf("unknown level %q: use strict, balanced or max", *level)
-		}
-		var n int
-		n, err = sites.Update(context.Background(), dir, urls)
-		if err == nil {
-			fmt.Printf("Saved %d ad domains.\n", n)
-			n, err = cosmetic.Update(context.Background(), dir)
-		}
-		if err == nil {
-			nr, _ := netfilter.Load(dir, cosmetic.ListFile)
-			fmt.Printf("Saved %d element-hiding rules and %d URL rules. A running proxy picks them up within a minute.\n", n, nr.Len())
-		}
+		err = updateLists(dir, *level, *listURLs)
 	case "block", "allow", "skip":
 		err = addDomain(dir, cmd, fs.Arg(0))
 	case "run":
@@ -210,7 +190,10 @@ func main() {
 			// in use, certificate missing) must reach the log too.
 			log.SetOutput(f)
 		}
-		err = runProxy(dir, *addr, *sitesOn, out)
+		if !*sitesOn {
+			idle(out)
+		}
+		err = runProxy(dir, *addr, out)
 	default:
 		var ok bool
 		if ok, err = platformCommand(cmd, dir); !ok {
@@ -223,23 +206,50 @@ func main() {
 	}
 }
 
+// updateLists is `shoo update-lists`. A level given here is saved, so the
+// weekly refresh keeps it.
+func updateLists(dir, level, urls string) error {
+	from := listSources(dir)
+	if urls != "" {
+		from = strings.Split(urls, ",")
+	} else if level != "" {
+		s := loadSettings(dir)
+		s.Sites = level
+		if err := s.valid(); err != nil {
+			return err
+		}
+		if err := saveSettings(dir, s); err != nil {
+			return err
+		}
+		from = sites.Levels[level]
+	}
+	n, err := sites.Update(context.Background(), dir, from)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Saved %d ad domains.\n", n)
+	n, failed, err := cosmetic.Update(context.Background(), dir)
+	if err != nil {
+		return err
+	}
+	for _, f := range failed {
+		fmt.Printf("Could not download %s\n", f)
+	}
+	nr, err := netfilter.Load(dir, cosmetic.ListFile)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Saved %d element-hiding rules and %d URL rules. A running proxy picks them up within a minute.\n", n, nr.Len())
+	return nil
+}
+
 func addDomain(dir, cmd, arg string) error {
 	d, err := sites.ValidateDomain(arg)
 	if err != nil {
 		return err
 	}
-	if sites.IsYouTube(d) {
-		if cmd != "allow" {
-			return fmt.Errorf("%s is part of YouTube, which is handled separately and never blocked", d)
-		}
-		if err := sites.AddDomain(dir, sites.AllowFile, d); err != nil {
-			return err
-		}
-		fmt.Printf("YouTube ad blocking is off: YouTube now shows ads. A running proxy picks this up within a minute; %s.\nTo turn it back on, run `shoo setup` or delete the line %s from %s.\n", reopenBrief, d, filepath.Join(dir, sites.AllowFile))
-		if loadSettings(dir).Sites == sitesOff {
-			fmt.Println("Ad blocking on other websites is off too, so shoo now does nothing. Run `shoo setup` to turn one back on.")
-		}
-		return nil
+	if sites.Untouched(d) {
+		return fmt.Errorf("%s is part of YouTube, which shoo leaves alone: there is nothing to change", d)
 	}
 	file := sites.BlockFile
 	switch cmd {
@@ -276,121 +286,91 @@ func openLog(path string) (*os.File, error) {
 	return f, nil
 }
 
-func runProxy(dir, addr string, sitesOn bool, out io.Writer) error {
+// idle replaces the proxy for someone who had chosen to block ads on YouTube
+// only, which shoo no longer does: they didn't agree to more. It doesn't
+// return, because the system would start shoo again and again.
+func idle(out io.Writer) {
+	log.New(out, "shoo: ", log.LstdFlags).Printf("doing nothing: shoo no longer blocks YouTube ads, and blocking on other websites is off. Run `shoo setup` to turn it on, or `shoo uninstall`")
+	for {
+		time.Sleep(time.Hour)
+	}
+}
+
+func runProxy(dir, addr string, out io.Writer) error {
 	ca, err := certs.Load(dir)
 	if err != nil {
 		return err
 	}
 	logger := log.New(out, "shoo: ", log.LstdFlags)
-	p := proxy.New(ca, prune.Default, logger)
-	p.Addr = addr
-	// A backup script in YouTube pages that mutes and skips an ad only if
-	// one still plays.
-	p.Upstream = &ytskip.Transport{Next: p.Upstream, Log: logger}
+	if r := certs.ReplaceReason(ca.Cert, sites.Exclusions()); r != "" {
+		logger.Printf("the certificate should be replaced (%s): run `shoo setup`", r)
+	}
+	list, err := sites.Load(dir)
+	if err != nil {
+		return err
+	}
+	if list.Len() == 0 {
+		logger.Printf("no ad-domain list yet: run `shoo update-lists`")
+	}
+	rules, err := cosmetic.Load(dir)
+	if err != nil {
+		return err
+	}
+	netRules, err := netfilter.Load(dir, cosmetic.ListFile)
+	if err != nil {
+		return err
+	}
 	rec := stats.Open(filepath.Join(dir, stats.ProxyFile), logger)
 	go rec.Run(30 * time.Second)
 	saveOnExit(rec)
-	p.Pruned = func() { rec.Add(stats.YouTube, "") }
-	p.YouTubeOff = watchYouTubeOff(dir, logger)
-	// Without -sites only YouTube is decrypted (and only YouTube goes
-	// through the proxy, see proxy.PAC).
-	var handler http.Handler = p
-	if sitesOn {
-		if certs.Constrained(ca.Cert) {
-			logger.Printf("the certificate only works for YouTube: run `shoo setup` to block ads and hide ad boxes on other websites")
-		} else if r := certs.ReplaceReason(ca.Cert, sites.Exclusions(), true); r != "" {
-			logger.Printf("the certificate should be replaced (%s): run `shoo setup`", r)
+
+	p := proxy.New(ca, logger)
+	h := sites.NewHandler(p, addr, list, logger)
+	h.Stats = rec
+	urlRules := netfilter.NewEngine(netRules)
+	p.Blocked = h.Blocked
+	p.Decrypt = h.Decrypt
+	p.Cosmetic = cosmetic.NewEngine(rules)
+	p.Filter = func(r *http.Request, scheme, host string) bool {
+		if h.Exempt(hostOnly(host)) {
+			return false
 		}
-		list, err := sites.Load(dir)
-		if err != nil {
-			return err
+		req := netfilter.FromHTTP(r, scheme, host)
+		if urlRules.Match(req) == "" {
+			return false
 		}
-		if list.Len() == 0 {
-			logger.Printf("no ad-domain list yet: run `shoo update-lists` (YouTube blocking works without it)")
-		}
-		rules, err := cosmetic.Load(dir)
-		if err != nil {
-			return err
-		}
-		netRules, err := netfilter.Load(dir, cosmetic.ListFile)
-		if err != nil {
-			return err
-		}
-		h := sites.NewHandler(p, addr, list, logger)
-		h.Stats = rec
-		urlRules := netfilter.NewEngine(netRules)
-		if !certs.Constrained(ca.Cert) {
-			p.Decrypt = h.Decrypt
-			p.Cosmetic = cosmetic.NewEngine(rules)
-			p.Filter = func(r *http.Request, scheme, host string) bool {
-				if h.Exempt(hostOnly(host)) {
-					return false
-				}
-				req := netfilter.FromHTTP(r, scheme, host)
-				if urlRules.Match(req) == "" {
-					return false
-				}
-				h.CountBlocked(urlKind(req.Type), req.Host)
-				return true
-			}
-		}
-		p.Blocked = h.Blocked
-		go h.Watch(dir, 30*time.Second)
-		go sites.AutoUpdate(context.Background(), dir, 7*24*time.Hour, logger)
-		if p.Cosmetic != nil {
-			// The filter lists file has both kinds of rules.
-			reload := func(r *cosmetic.Rules) {
-				p.Cosmetic.SetRules(r)
-				if nr, err := netfilter.Load(dir, cosmetic.ListFile); err != nil {
-					logger.Printf("loading URL rules: %v", err)
-				} else {
-					urlRules.SetRules(nr)
-				}
-				logger.Printf("filter lists loaded: %d element-hiding rules, %d URL rules", r.Len(), urlRules.Rules().Len())
-			}
-			go watchFile(filepath.Join(dir, cosmetic.ListFile), 30*time.Second, func() {
-				if r, err := cosmetic.Load(dir); err == nil {
-					reload(r)
-				}
-			})
-			go cosmetic.AutoUpdate(context.Background(), dir, 7*24*time.Hour, logger, reload)
-		}
-		handler = h
-		logger.Printf("blocking %d ad domains and %d URL rules, hiding ad boxes with %d rules", list.Len(), urlRules.Rules().Len(), rules.Len())
+		h.CountBlocked(urlKind(req.Type), req.Host)
+		return true
 	}
+	go h.Watch(dir, 30*time.Second)
+	go sites.AutoUpdate(context.Background(), dir, 7*24*time.Hour, func() []string { return listSources(dir) }, logger)
+	// The filter lists file has both kinds of rules.
+	go sites.WatchFiles([]string{filepath.Join(dir, cosmetic.ListFile)}, 30*time.Second, func() {
+		r, err := cosmetic.Load(dir)
+		if err != nil {
+			logger.Printf("loading element-hiding rules: %v", err)
+			return
+		}
+		nr, err := netfilter.Load(dir, cosmetic.ListFile)
+		if err != nil {
+			logger.Printf("loading URL rules: %v", err)
+			return
+		}
+		p.Cosmetic.SetRules(r)
+		urlRules.SetRules(nr)
+		logger.Printf("filter lists loaded: %d element-hiding rules, %d URL rules", r.Len(), nr.Len())
+	})
+	go cosmetic.AutoUpdate(context.Background(), dir, 7*24*time.Hour, logger)
+	logger.Printf("blocking %d ad domains and %d URL rules, hiding ad boxes with %d rules", list.Len(), netRules.Len(), rules.Len())
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           handler,
+		Handler:           h,
 		ReadHeaderTimeout: 30 * time.Second,
 		ErrorLog:          logger,
 	}
 	notePID(dir)
 	logger.Printf("shoo %s listening on %s (PAC file: http://%s/proxy.pac)", version, addr, addr)
 	return srv.ListenAndServe()
-}
-
-// watchYouTubeOff returns whether `shoo allow youtube.com` turned YouTube ad
-// blocking off, rechecking the allow file when it changes.
-func watchYouTubeOff(dir string, logger *log.Logger) func() bool {
-	var off atomic.Bool
-	check := func() {
-		v, err := sites.YouTubeOff(dir)
-		if err != nil {
-			logger.Printf("reading allow list: %v", err)
-			return
-		}
-		if off.Swap(v) == v {
-			return
-		}
-		if v {
-			logger.Printf("YouTube ad blocking is off (YouTube is in %s)", sites.AllowFile)
-		} else {
-			logger.Printf("YouTube ad blocking is on again")
-		}
-	}
-	check()
-	go sites.WatchFiles(dir, 30*time.Second, check)
-	return off.Load
 }
 
 // urlKind is the stats kind of a request blocked by URL.
@@ -432,24 +412,6 @@ func neverDecrypt(dir string) []string {
 		return l.SkipDomains()
 	}
 	return sites.Exclusions()
-}
-
-// watchFile calls changed when the file at path changes.
-func watchFile(path string, every time.Duration, changed func()) {
-	state := func() string {
-		fi, err := os.Stat(path)
-		if err != nil {
-			return "-"
-		}
-		return fmt.Sprint(fi.ModTime().UnixNano(), fi.Size())
-	}
-	last := state()
-	for range time.Tick(every) {
-		if cur := state(); cur != last {
-			last = cur
-			changed()
-		}
-	}
 }
 
 // dataDir is shoo's folder in dataBase. Under sudo it is only used by commands

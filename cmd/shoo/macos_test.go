@@ -36,9 +36,9 @@ func TestAgentPlist(t *testing.T) {
 }
 
 func TestAgentPlistChoices(t *testing.T) {
-	p := agentPlist("/bin/shoo", "127.0.0.1:8899", "/tmp/y.log", Settings{Sites: sitesOff, StartAtLogin: false})
+	p := agentPlist("/bin/shoo", "127.0.0.1:8899", "/tmp/y.log", Settings{Sites: "strict"})
 	for _, want := range []string{
-		"<string>127.0.0.1:8899</string>\n\t\t<string>-sites=false</string>",
+		"<string>-log</string>\n\t\t<string>/tmp/y.log</string>",
 		"<key>KeepAlive</key>\n\t<false/>",
 		"<key>RunAtLoad</key>\n\t<false/>",
 	} {

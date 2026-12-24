@@ -204,7 +204,7 @@ func shooDNS(v6 bool) []string {
 }
 
 func usesShooDNS(a winnet.Adapter, v6 bool) bool {
-	return slices.Equal(winnet.StaticDNS(a.GUID, v6), shooDNS(v6))
+	return slices.Equal(staticDNS(a.GUID, v6), shooDNS(v6))
 }
 
 // dnsEverywhere reports whether every adapter uses shoo's DNS.
@@ -222,8 +222,14 @@ func dnsEverywhere() bool {
 	return true
 }
 
-// setAdapterDNS changes one adapter's DNS servers. Empty means automatic.
-func setAdapterDNS(a winnet.Adapter, v6 bool, servers []string) error {
+// netshDNS changes one adapter's DNS servers. Empty means automatic.
+// Variables so the tests don't change this computer's settings.
+var (
+	setAdapterDNS = netshDNS
+	staticDNS     = winnet.StaticDNS
+)
+
+func netshDNS(a winnet.Adapter, v6 bool, servers []string) error {
 	family, name := "ipv4", fmt.Sprintf("name=%d", a.Index)
 	if v6 {
 		family = "ipv6"
@@ -396,19 +402,20 @@ func enableDNS(exe, dir string) error {
 	if err := writeDNSUsers(withDir(users, dir)); err != nil {
 		return err
 	}
-	if err := installDNSService(exe); err != nil {
-		return fmt.Errorf("starting the DNS service: %w", err)
+	startErr := installDNSService(exe)
+	if startErr != nil {
+		startErr = fmt.Errorf("starting the DNS service: %w", startErr)
+	} else if !waitForDNS() {
+		startErr = fmt.Errorf("the DNS service didn't start; see %s", dnsLogFile())
 	}
-	ok := waitForDNS()
-	before, _ := readDNSBefore()
+	before := readBefore(dnsBeforePath())
 	adapters, err := managedAdapters()
 	if err != nil {
-		return err
+		return errors.Join(startErr, err)
 	}
-	if !ok {
+	if startErr != nil {
 		// An update that won't start must not leave Windows with no DNS.
-		restoreAdapters(adapters, before)
-		return fmt.Errorf("the DNS service didn't start, so DNS settings were left automatic or as before; see %s", dnsLogFile())
+		return errors.Join(startErr, restoreAdapters(adapters, before))
 	}
 	families := []bool{false}
 	if dnsAnswersAt(dnsAddr6) {
@@ -429,7 +436,7 @@ func enableDNS(exe, dir string) error {
 			// DNS servers set by hand.
 			key := beforeKey(a.GUID, v6)
 			before[key] = winnet.StaticDNS(a.GUID, v6)
-			if err := writeDNSBefore(before); err != nil {
+			if err := writeBefore(dnsBeforePath(), before); err != nil {
 				return fmt.Errorf("saving the DNS settings: %w", err)
 			}
 			if err := setAdapterDNS(a, v6, shooDNS(v6)); err != nil {
@@ -443,11 +450,18 @@ func enableDNS(exe, dir string) error {
 		}
 	}
 	flushDNSCache()
-	return writeDNSBefore(before)
+	return writeBefore(dnsBeforePath(), before)
 }
 
 // restoreAdapters puts back the DNS settings of adapters using shoo's DNS.
-func restoreAdapters(adapters []winnet.Adapter, before map[string][]string) {
+func restoreAdapters(adapters []winnet.Adapter, before map[string][]string) error {
+	err := errors.Join(restorePresent(adapters, before), restoreAbsent(before))
+	flushDNSCache()
+	return err
+}
+
+func restorePresent(adapters []winnet.Adapter, before map[string][]string) error {
+	var failed []error
 	for _, a := range adapters {
 		restored := false
 		for _, v6 := range []bool{false, true} {
@@ -455,7 +469,7 @@ func restoreAdapters(adapters []winnet.Adapter, before map[string][]string) {
 				continue
 			}
 			if err := setAdapterDNS(a, v6, before[beforeKey(a.GUID, v6)]); err != nil {
-				fmt.Printf("  %-24s DNS: %v\n", a.Name, err)
+				failed = append(failed, fmt.Errorf("putting back the DNS setting of %s: %w", a.Name, err))
 				continue
 			}
 			restored = true
@@ -464,22 +478,26 @@ func restoreAdapters(adapters []winnet.Adapter, before map[string][]string) {
 			fmt.Printf("  %-24s DNS back to normal\n", a.Name)
 		}
 	}
-	restoreAbsent(before)
-	flushDNSCache()
+	return errors.Join(failed...)
 }
 
 // restoreAbsent puts back the DNS settings of adapters that are switched off
 // or unplugged. Windows doesn't list those, but keeps their settings and uses
 // them again later: left pointed at shoo, such an adapter would have no DNS
 // once shoo is gone.
-func restoreAbsent(before map[string][]string) {
+func restoreAbsent(before map[string][]string) error {
 	present, err := winnet.Adapters()
 	if err != nil {
-		return
+		return err
 	}
+	var failed []error
 	for _, v6 := range []bool{false, true} {
 		guids, err := winnet.Interfaces(v6)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // Windows without IPv6
+		}
 		if err != nil {
+			failed = append(failed, err)
 			continue
 		}
 		static := func(guid string) []string { return winnet.StaticDNS(guid, v6) }
@@ -489,12 +507,13 @@ func restoreAbsent(before map[string][]string) {
 				name = guid
 			}
 			if err := winnet.SetStaticDNS(guid, v6, savedDNS(before, guid, v6)); err != nil {
-				fmt.Printf("  %-24s DNS: %v\n", name, err)
+				failed = append(failed, fmt.Errorf("putting back the DNS setting of %s: %w", name, err))
 				continue
 			}
 			fmt.Printf("  %-24s DNS back to normal (adapter off or unplugged)\n", name)
 		}
 	}
+	return errors.Join(failed...)
 }
 
 // absentShooInterfaces picks the interfaces in guids that Windows didn't list
@@ -543,12 +562,14 @@ func disableDNS(dir string) error {
 		fmt.Println("  DNS service kept: other people on this PC use shoo")
 		return restartDNSService()
 	}
-	before, _ := readDNSBefore()
+	before := readBefore(dnsBeforePath())
 	adapters, err := managedAdapters()
 	if err != nil {
 		return err
 	}
-	restoreAdapters(adapters, before)
+	if err := restoreAdapters(adapters, before); err != nil {
+		return fmt.Errorf("%w (shoo's DNS service was kept, so websites still load)", err)
+	}
 
 	m, err := mgr.Connect()
 	if err != nil {
@@ -569,7 +590,7 @@ func disableDNS(dir string) error {
 		winacl.Revoke(filepath.Dir(dnsStatsFile(dir)), account)
 	}
 	var failed []string
-	beforeFile := filepath.Join(systemDir(), dnsBeforeFile)
+	beforeFile := dnsBeforePath()
 	usersFile := filepath.Join(systemDir(), dnsUsersFile)
 	for _, p := range []string{dnsBinary(), dnsLogFile(), beforeFile, beforeFile + ".tmp", usersFile, usersFile + ".tmp"} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {

@@ -13,20 +13,23 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
 )
 
 const (
-	dnsLabel     = "com.kornelkaa.shoo.dns"
+	dnsLabel   = "com.kornelkaa.shoo.dns"
+	dnsLogPath = "/Library/Logs/shoo-dns.log"
+)
+
+// Variables so the tests can use other places.
+var (
 	dnsPlistPath = "/Library/LaunchDaemons/" + dnsLabel + ".plist"
 	// sysDir holds root-owned files: a copy of the shoo binary for the
 	// system service (so it never runs a file the user account can change)
 	// and the DNS settings from before shoo, to put back later.
-	sysDir     = "/Library/Application Support/shoo"
-	dnsLogPath = "/Library/Logs/shoo-dns.log"
+	sysDir = "/Library/Application Support/shoo"
 )
 
 // dnsInstalled reports whether the DNS system service is installed.
@@ -79,7 +82,7 @@ func usesShooDNS(svc string) bool {
 
 // dnsEverywhere reports whether every network service uses shoo's DNS.
 func dnsEverywhere() bool {
-	svcs, err := networkServices()
+	svcs, err := networkServices(false)
 	if err != nil || len(svcs) == 0 {
 		return false
 	}
@@ -94,7 +97,7 @@ func dnsEverywhere() bool {
 // enableDNS (root) installs the DNS system service and points every network
 // service's DNS at it. It only switches DNS once the server answers.
 func enableDNS(exe, dir string) error {
-	if os.Geteuid() != 0 {
+	if !isAdmin() {
 		return errors.New("needs admin rights: run `sudo shoo enable -dns -data DIR`")
 	}
 	if _, _, err := dirOwner(dir); err != nil {
@@ -110,7 +113,41 @@ func enableDNS(exe, dir string) error {
 			return err
 		}
 	}
-	// (Re)start so a new binary or folder takes effect.
+	if err := startDNS(); err != nil {
+		// An update that won't start must not leave the Mac with no DNS.
+		return errors.Join(err, restoreDNS())
+	}
+
+	svcs, err := networkServices(false)
+	if err != nil {
+		return err
+	}
+	before := readBefore(dnsBeforePath())
+	for _, svc := range svcs {
+		if usesShooDNS(svc) {
+			fmt.Printf("  %-24s DNS already shoo\n", svc)
+			continue
+		}
+		// Saved before the change, so a crash in between can't lose DNS
+		// servers set by hand.
+		before[svc] = getDNSServers(svc)
+		if err := writeBefore(dnsBeforePath(), before); err != nil {
+			return fmt.Errorf("saving the DNS settings: %w", err)
+		}
+		if err := run("networksetup", "-setdnsservers", svc, dnsServerIP); err != nil {
+			fmt.Printf("  %-24s DNS not changed: %v\n", svc, err)
+			delete(before, svc)
+			continue
+		}
+		fmt.Printf("  %-24s DNS shoo\n", svc)
+	}
+	flushDNSCache()
+	return writeBefore(dnsBeforePath(), before)
+}
+
+// startDNS (re)starts the DNS service, so a new binary or folder takes effect,
+// and waits until it answers.
+func startDNS() error {
 	exec.Command("launchctl", "bootout", "system/"+dnsLabel).Run()
 	var out []byte
 	var err error
@@ -125,34 +162,9 @@ func enableDNS(exe, dir string) error {
 		return fmt.Errorf("starting the DNS service: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	if !waitForDNS() {
-		return fmt.Errorf("the DNS service didn't start, so DNS settings were left unchanged; see %s", dnsLogPath)
+		return fmt.Errorf("the DNS service didn't start; see %s", dnsLogPath)
 	}
-
-	svcs, err := networkServices()
-	if err != nil {
-		return err
-	}
-	before, _ := readDNSBefore()
-	for _, svc := range svcs {
-		if usesShooDNS(svc) {
-			fmt.Printf("  %-24s DNS already shoo\n", svc)
-			continue
-		}
-		// Saved before the change, so a crash in between can't lose DNS
-		// servers set by hand.
-		before[svc] = getDNSServers(svc)
-		if err := writeDNSBefore(before); err != nil {
-			return fmt.Errorf("saving the DNS settings: %w", err)
-		}
-		if err := run("networksetup", "-setdnsservers", svc, dnsServerIP); err != nil {
-			fmt.Printf("  %-24s DNS not changed: %v\n", svc, err)
-			delete(before, svc)
-			continue
-		}
-		fmt.Printf("  %-24s DNS shoo\n", svc)
-	}
-	flushDNSCache()
-	return writeDNSBefore(before)
+	return nil
 }
 
 // flushDNSCache makes macOS forget addresses it looked up earlier, so ad
@@ -162,13 +174,15 @@ func flushDNSCache() {
 	exec.Command("/usr/bin/killall", "-HUP", "mDNSResponder").Run()
 }
 
-// disableDNS (root) puts the DNS settings back and removes the DNS service.
-func disableDNS(string) error {
-	if os.Geteuid() != 0 {
-		return errors.New("needs admin rights: run `sudo shoo disable`")
+// restoreDNS (root) puts back the DNS setting of every network service that
+// uses shoo's, also of the ones that are switched off.
+func restoreDNS() error {
+	svcs, err := networkServices(true)
+	if err != nil {
+		return fmt.Errorf("listing the network services: %w", err)
 	}
-	before, _ := readDNSBefore()
-	svcs, _ := networkServices()
+	before := readBefore(dnsBeforePath())
+	var failed []error
 	for _, svc := range svcs {
 		if !usesShooDNS(svc) {
 			continue
@@ -178,15 +192,47 @@ func disableDNS(string) error {
 			args = append(args, "Empty") // back to the network's automatic DNS
 		}
 		if err := run("networksetup", args...); err != nil {
-			fmt.Printf("  %-24s DNS: %v\n", svc, err)
+			failed = append(failed, fmt.Errorf("putting back the DNS setting of %s: %w", svc, err))
 			continue
 		}
 		fmt.Printf("  %-24s DNS back to normal\n", svc)
 	}
 	flushDNSCache()
+	return errors.Join(failed...)
+}
+
+// otherLocations lists the network locations that aren't in use now. Their
+// settings can only be changed by switching to them.
+func otherLocations() []string {
+	cur, _ := exec.Command("networksetup", "-getcurrentlocation").Output()
+	all, _ := exec.Command("networksetup", "-listlocations").Output()
+	var out []string
+	for _, l := range strings.Split(string(all), "\n") {
+		if l = strings.TrimSpace(l); l != "" && l != strings.TrimSpace(string(cur)) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// disableDNS (root) puts the DNS settings back and removes the DNS service.
+// If a setting can't be put back the service stays: without it the Mac would
+// have no DNS.
+func disableDNS(string) error {
+	if !isAdmin() {
+		return errors.New("needs admin rights: run `sudo shoo disable`")
+	}
+	if err := restoreDNS(); err != nil {
+		return fmt.Errorf("%w (shoo's DNS service was kept, so websites still load)", err)
+	}
+	if l := otherLocations(); dnsInstalled() && len(l) > 0 {
+		fmt.Printf("  note: your other network locations (%s) may still use shoo. If websites don't\n"+
+			"  load there, remove 127.0.0.1 in System Settings > Network > Details > DNS,\n"+
+			"  and turn off Automatic proxy configuration under Proxies.\n", strings.Join(l, ", "))
+	}
 	exec.Command("launchctl", "bootout", "system/"+dnsLabel).Run()
 	var failed []string
-	beforeFile := filepath.Join(sysDir, dnsBeforeFile)
+	beforeFile := dnsBeforePath()
 	for _, p := range []string{dnsPlistPath, dnsBinary(), beforeFile, beforeFile + ".tmp"} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			failed = append(failed, p)

@@ -16,12 +16,14 @@ import (
 	"strings"
 )
 
-const (
+const dnsLogPath = "/var/log/shoo-dns.log"
+
+// Variables so the tests can use other places.
+var (
 	dnsUnitPath = "/etc/systemd/system/" + dnsUnitName
 	// sysDir holds the root-owned copy of the shoo binary the system
 	// service runs, so it never runs a file the user account can change.
 	sysDir     = "/usr/local/libexec/shoo"
-	dnsLogPath = "/var/log/shoo-dns.log"
 	nmConfPath = "/etc/NetworkManager/conf.d/90-shoo-dns.conf"
 )
 
@@ -64,7 +66,7 @@ func portFree() error {
 // enableDNS (root) installs the DNS system service and points
 // NetworkManager at it. It only switches DNS once the server answers.
 func enableDNS(exe, dir string) error {
-	if os.Geteuid() != 0 {
+	if !isAdmin() {
 		return errors.New("needs admin rights: run `sudo shoo enable -dns -data DIR`")
 	}
 	uid, gid, err := dirOwner(dir)
@@ -91,16 +93,9 @@ func enableDNS(exe, dir string) error {
 	if err := systemctl("daemon-reload"); err != nil {
 		return err
 	}
-	// (Re)start so a new binary or folder takes effect.
-	exec.Command("systemctl", "stop", dnsUnitName).Run()
-	if err := portFree(); err != nil {
-		return err
-	}
-	if err := systemctl("enable", "--now", dnsUnitName); err != nil {
-		return fmt.Errorf("starting the DNS service: %w", err)
-	}
-	if !waitForDNS() {
-		return fmt.Errorf("the DNS service didn't start, so DNS settings were left unchanged; see %s", dnsLogPath)
+	if err := startDNS(); err != nil {
+		// An update that won't start must not leave the computer with no DNS.
+		return errors.Join(err, restoreDNS())
 	}
 
 	if cur, err := os.ReadFile(nmConfPath); err != nil || string(cur) != nmDNSConf {
@@ -119,28 +114,56 @@ func enableDNS(exe, dir string) error {
 	return nil
 }
 
+// startDNS (re)starts the DNS service, so a new binary or folder takes effect,
+// and waits until it answers.
+func startDNS() error {
+	exec.Command("systemctl", "stop", dnsUnitName).Run()
+	if err := portFree(); err != nil {
+		return err
+	}
+	if err := systemctl("enable", "--now", dnsUnitName); err != nil {
+		return fmt.Errorf("starting the DNS service: %w", err)
+	}
+	if !waitForDNS() {
+		return fmt.Errorf("the DNS service didn't start; see %s", dnsLogPath)
+	}
+	return nil
+}
+
+// restoreDNS (root) makes NetworkManager use the network's own DNS again.
+func restoreDNS() error {
+	if !fileExists(nmConfPath) {
+		return nil
+	}
+	if err := os.Remove(nmConfPath); err != nil {
+		return err
+	}
+	if err := run("nmcli", "general", "reload"); err != nil && networkManager() {
+		// It still uses shoo. Keep the file, so trying again starts here.
+		return errors.Join(fmt.Errorf("telling NetworkManager to stop using shoo's DNS: %w", err),
+			os.WriteFile(nmConfPath, []byte(nmDNSConf), 0o644))
+	}
+	fmt.Printf("  %-24s DNS back to normal\n", "all connections")
+	flushDNSCache()
+	return nil
+}
+
 // flushDNSCache makes systemd-resolved forget addresses it looked up
 // earlier, so ad domains it already knew are looked up again.
 func flushDNSCache() {
 	exec.Command("resolvectl", "flush-caches").Run()
 }
 
-// disableDNS (root) puts DNS back and removes the DNS service.
+// disableDNS (root) puts DNS back and removes the DNS service. If DNS can't be
+// put back the service stays: without it the computer would have no DNS.
 func disableDNS(string) error {
-	if os.Geteuid() != 0 {
+	if !isAdmin() {
 		return errors.New("needs admin rights: run `sudo shoo disable-dns`")
 	}
-	var failed []string
-	// DNS goes back to normal first, so lookups never go to a stopped server.
-	if fileExists(nmConfPath) {
-		if err := os.Remove(nmConfPath); err != nil {
-			failed = append(failed, nmConfPath)
-		} else {
-			exec.Command("nmcli", "general", "reload").Run()
-			fmt.Printf("  %-24s DNS back to normal\n", "all connections")
-		}
+	if err := restoreDNS(); err != nil {
+		return fmt.Errorf("%w (shoo's DNS service was kept, so websites still load)", err)
 	}
-	flushDNSCache()
+	var failed []string
 	exec.Command("systemctl", "disable", "--now", dnsUnitName).Run()
 	for _, p := range []string{dnsUnitPath, dnsBinary()} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {

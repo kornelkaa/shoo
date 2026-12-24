@@ -40,10 +40,7 @@ func sdPath(s string) string { return strings.ReplaceAll(s, "%", "%%") }
 // StartAtLogin it is enabled (starts with the login session) and restarted
 // if it stops; without, it only runs when started (`shoo start`).
 func agentUnit(bin, addr, logFile string, s Settings) string {
-	args := []string{sdQuote(bin), "run", "-addr", sdQuote(addr)}
-	if s.Sites == sitesOff {
-		args = append(args, "-sites=false")
-	}
+	args := []string{sdQuote(bin), "run", "-addr", sdQuote(addr), "-log", sdQuote(logFile)}
 	restart := "no"
 	if s.StartAtLogin {
 		restart = "always"

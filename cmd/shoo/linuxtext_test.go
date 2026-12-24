@@ -82,7 +82,8 @@ func TestFirefoxProfiles(t *testing.T) {
 	mk(filepath.Join(home, ".config/mozilla/firefox/z.default/cert9.db"))
 	got := firefoxProfiles(home)
 	for i := range got {
-		got[i], _ = filepath.Rel(home, got[i])
+		rel, _ := filepath.Rel(home, got[i])
+		got[i] = filepath.ToSlash(rel) // this test runs on Windows too
 	}
 	slices.Sort(got)
 	want := []string{

@@ -7,7 +7,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"html"
@@ -29,8 +28,6 @@ const (
 	sysDir     = "/Library/Application Support/shoo"
 	dnsLogPath = "/Library/Logs/shoo-dns.log"
 )
-
-func dnsBinary() string { return filepath.Join(sysDir, "shoo") }
 
 // dnsInstalled reports whether the DNS system service is installed.
 func dnsInstalled() bool { return fileExists(dnsPlistPath) }
@@ -141,7 +138,12 @@ func enableDNS(exe, dir string) error {
 			fmt.Printf("  %-24s DNS already shoo\n", svc)
 			continue
 		}
+		// Saved before the change, so a crash in between can't lose DNS
+		// servers set by hand.
 		before[svc] = getDNSServers(svc)
+		if err := writeDNSBefore(before); err != nil {
+			return fmt.Errorf("saving the DNS settings: %w", err)
+		}
 		if err := run("networksetup", "-setdnsservers", svc, dnsServerIP); err != nil {
 			fmt.Printf("  %-24s DNS not changed: %v\n", svc, err)
 			delete(before, svc)
@@ -150,8 +152,7 @@ func enableDNS(exe, dir string) error {
 		fmt.Printf("  %-24s DNS shoo\n", svc)
 	}
 	flushDNSCache()
-	b, _ := json.MarshalIndent(before, "", "  ")
-	return os.WriteFile(filepath.Join(sysDir, dnsBeforeFile), b, 0o644)
+	return writeDNSBefore(before)
 }
 
 // flushDNSCache makes macOS forget addresses it looked up earlier, so ad
@@ -162,7 +163,7 @@ func flushDNSCache() {
 }
 
 // disableDNS (root) puts the DNS settings back and removes the DNS service.
-func disableDNS() error {
+func disableDNS(string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("needs admin rights: run `sudo shoo disable`")
 	}
@@ -185,7 +186,8 @@ func disableDNS() error {
 	flushDNSCache()
 	exec.Command("launchctl", "bootout", "system/"+dnsLabel).Run()
 	var failed []string
-	for _, p := range []string{dnsPlistPath, dnsBinary(), filepath.Join(sysDir, dnsBeforeFile)} {
+	beforeFile := filepath.Join(sysDir, dnsBeforeFile)
+	for _, p := range []string{dnsPlistPath, dnsBinary(), beforeFile, beforeFile + ".tmp"} {
 		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
 			failed = append(failed, p)
 		}

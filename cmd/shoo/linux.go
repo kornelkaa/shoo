@@ -20,7 +20,6 @@ const (
 	trustPrompt  = "adding it to Chrome and Firefox; the system store asks for your password (sudo)"
 	stopNote     = "shoo is stopped until `shoo start` (or your next login, if it starts at login).\nMeanwhile YouTube shows ads. Ad domains on other sites stay blocked (DNS keeps running)."
 	certStore    = "trust stores"
-	disableHint  = "shoo disable"
 )
 
 const usageSteps = `  shoo enable [-force] [-dns]
@@ -63,9 +62,9 @@ func cmdEnable(dir, pacURL string, force, dnsOn bool) error {
 }
 
 // cmdDisable is `shoo disable`: the proxy setting, then DNS (sudo).
-func cmdDisable(_, pacURL string) error {
+func cmdDisable(dir, pacURL string) error {
 	if os.Geteuid() == 0 {
-		return disableDNS()
+		return disableDNS(dir)
 	}
 	err := disable(pacURL)
 	if dnsInstalled() || fileExists(nmConfPath) {
@@ -120,7 +119,18 @@ func applyNetwork(exe, dir, addr, pacURL string, wantDNS bool) error {
 }
 
 // turnOffNetwork is uninstall's network step.
-func turnOffNetwork(_, _, pacURL string) error { return cmdDisable("", pacURL) }
+func turnOffNetwork(_, dir, _, pacURL string) error {
+	if err := cmdDisable(dir, pacURL); err != nil {
+		return errors.New("run `shoo disable`")
+	}
+	return nil
+}
+
+// removeProgram isn't used here: uninstall still needs shoo after its network
+// step, to take the certificate out of the system store with sudo.
+func removeProgram(string, bool, int) error {
+	return errors.New("remove shoo with `sudo rm /usr/local/bin/shoo`")
+}
 
 // networkStatus is the last part of `shoo status`: the proxy settings and DNS.
 func networkStatus(pacURL string, showDNS bool) {
@@ -131,18 +141,7 @@ func networkStatus(pacURL string, showDNS bool) {
 	}
 	for _, p := range places {
 		_, url, pac := p.get()
-		var line string
-		switch {
-		case pac && url == pacURL:
-			line = "on"
-		case pac && isShooPAC(url, pacURL):
-			line = "on, but an older PAC address (run `shoo setup`)"
-		case pac:
-			line = "not shoo (another PAC file is on: " + url + ")"
-		default:
-			line = "off"
-		}
-		fmt.Printf("  %-24s %s\n", p.name, line)
+		fmt.Printf("  %-24s %s\n", p.name, pacLine(url, pac, pacURL))
 	}
 	switch {
 	case dnsEverywhere():

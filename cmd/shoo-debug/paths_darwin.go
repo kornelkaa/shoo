@@ -8,7 +8,7 @@ import (
 )
 
 // logsDir is where the recordings go: ~/Library/Logs.
-func logsDir() string {
+func logsDir(string) string {
 	home, _ := os.UserHomeDir()
 	return filepath.Join(home, "Library", "Logs")
 }

@@ -8,7 +8,7 @@ import (
 )
 
 // logsDir is where the recordings go: ~/.local/state (or $XDG_STATE_HOME).
-func logsDir() string {
+func logsDir(string) string {
 	if s := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(s) {
 		return s
 	}

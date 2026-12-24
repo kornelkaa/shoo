@@ -25,8 +25,6 @@ const (
 	nmConfPath = "/etc/NetworkManager/conf.d/90-shoo-dns.conf"
 )
 
-func dnsBinary() string { return filepath.Join(sysDir, "shoo") }
-
 // dnsInstalled reports whether the DNS system service is installed.
 func dnsInstalled() bool { return fileExists(dnsUnitPath) }
 
@@ -128,7 +126,7 @@ func flushDNSCache() {
 }
 
 // disableDNS (root) puts DNS back and removes the DNS service.
-func disableDNS() error {
+func disableDNS(string) error {
 	if os.Geteuid() != 0 {
 		return errors.New("needs admin rights: run `sudo shoo disable-dns`")
 	}

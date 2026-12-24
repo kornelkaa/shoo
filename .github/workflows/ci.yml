@@ -1,5 +1,6 @@
-# Tests shoo on both systems it runs on. scripts/release.sh runs on a Mac,
-# so without this the Linux code (systemd services, trust stores, proxy
+# Tests shoo on every system it runs on. scripts/release.sh runs on a Mac,
+# so without this the Windows code (DNS service, scheduled task, file
+# permissions) and the Linux code (systemd services, trust stores, proxy
 # settings) would only be built, never tested, before a release.
 name: CI
 
@@ -16,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: [macos-latest, ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -24,6 +25,9 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Formatting
+        shell: bash
         run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
       - run: go vet ./...
       - run: go test ./...
+      - name: Vulnerabilities
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

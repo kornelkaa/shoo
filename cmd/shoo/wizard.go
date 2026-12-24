@@ -12,6 +12,7 @@ import (
 
 	"github.com/charmbracelet/huh"
 
+	"shoo/internal/local"
 	"shoo/internal/sites"
 )
 
@@ -29,6 +30,9 @@ type Settings struct {
 	// StartAtLogin runs shoo in the background after login. When false,
 	// it runs until logout and is started again with `shoo start`.
 	StartAtLogin bool `json:"start_at_login"`
+	// Addr is this user's proxy address, chosen by setup (see chooseAddr),
+	// so people sharing a computer each have their own proxy.
+	Addr string `json:"addr,omitempty"`
 }
 
 const sitesOff = "off"
@@ -63,6 +67,11 @@ func loadSettings(dir string) Settings {
 func (s Settings) validLevel() error {
 	if _, ok := sites.Levels[s.Sites]; !ok && s.Sites != sitesOff {
 		return fmt.Errorf("unknown level %q", s.Sites)
+	}
+	if s.Addr != "" {
+		if err := local.RequireLoopback(s.Addr); err != nil {
+			return err
+		}
 	}
 	return nil
 }

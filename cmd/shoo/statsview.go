@@ -84,7 +84,7 @@ func loadStats(dir, addr string) stats.Data {
 	if proxy.Total == nil {
 		proxy, _ = stats.Load(filepath.Join(dir, stats.ProxyFile))
 	}
-	dns, _ := stats.Load(filepath.Join(dir, stats.DNSFile))
+	dns, _ := stats.Load(dnsStatsFile(dir))
 	return stats.Merge(proxy, dns)
 }
 

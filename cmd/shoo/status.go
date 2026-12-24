@@ -1,16 +1,16 @@
 package main
 
-// `shoo status`.
+// `shoo status`, and small helpers shared by every platform.
 
 import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	neturl "net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"shoo/internal/certs"
@@ -43,7 +43,7 @@ func status(dir, addr, pacURL string) {
 	fmt.Printf("Proxy on %s:\n", addr)
 	c := http.Client{Timeout: 2 * time.Second}
 	if resp, err := c.Get(pacURL); err != nil {
-		fmt.Println("  NOT running (run `shoo run`)")
+		fmt.Println("  NOT running (run `shoo start`)")
 	} else {
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
@@ -52,14 +52,13 @@ func status(dir, addr, pacURL string) {
 
 	fmt.Println("Background service:")
 	set := loadSettings(dir)
-	switch {
-	case agentLoaded() && set.StartAtLogin:
+	if agentLoaded() && set.StartAtLogin {
 		fmt.Println("  installed (starts at login)")
-	case agentLoaded():
+	} else if agentLoaded() {
 		fmt.Println("  installed (doesn't start at login: run `shoo start`)")
-	case agentInstalled():
+	} else if agentInstalled() {
 		fmt.Println("  stopped (run `shoo start`)")
-	default:
+	} else {
 		fmt.Println("  not installed (run `shoo setup`)")
 	}
 
@@ -82,7 +81,7 @@ func status(dir, addr, pacURL string) {
 		} else {
 			fmt.Println("  no element-hiding lists (run `shoo update-lists`)")
 		}
-		fmt.Printf("  %d sites never decrypted (banks, logins, Apple...; add with `shoo skip`)\n", len(sites.Exclusions()))
+		fmt.Printf("  %d sites never decrypted (banks, logins...; add with `shoo skip`)\n", len(sites.Exclusions()))
 	}
 	var st sites.Stats
 	if resp, err := c.Get("http://" + addr + "/stats"); err == nil {
@@ -101,16 +100,29 @@ func status(dir, addr, pacURL string) {
 	networkStatus(pacURL, set.Sites != sitesOff)
 }
 
-// isShooPAC reports whether url is shoo's PAC file, any version of it.
-func isShooPAC(url, pacURL string) bool {
-	base, _, _ := strings.Cut(pacURL, "?")
-	return url == base || strings.HasPrefix(url, base+"?")
+// pacLine describes one network setting, for `shoo status`.
+func pacLine(cur string, on bool, pacURL string) string {
+	switch {
+	case on && cur == pacURL:
+		return "on"
+	case on && isShooPAC(cur):
+		return "on, but an older PAC address (run `shoo setup`)"
+	case on:
+		return "not shoo (another PAC file is on: " + cur + ")"
+	}
+	return "off"
 }
 
-func run(name string, args ...string) error {
-	cmd := exec.Command(name, args...)
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	return cmd.Run()
+// isShooPAC reports whether url is a shoo PAC file: any version of it, and
+// on any port (setup gives each user their own, and older versions used
+// 8899).
+func isShooPAC(url string) bool {
+	u, err := neturl.Parse(url)
+	if err != nil || u.Scheme != "http" || u.Path != "/proxy.pac" || u.Port() == "" {
+		return false
+	}
+	ip := net.ParseIP(u.Hostname())
+	return ip != nil && ip.IsLoopback()
 }
 
 func fileExists(p string) bool {

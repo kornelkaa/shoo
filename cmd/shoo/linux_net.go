@@ -179,11 +179,11 @@ func enable(pacURL string, force bool) error {
 	before := readProxyBefore()
 	for _, p := range places {
 		mode, url, pac := p.get()
-		if pac && !isShooPAC(url, pacURL) && !force {
+		if pac && !isShooPAC(url) && !force {
 			fmt.Printf("  %-24s skipped: already uses %s (use -force to replace)\n", p.name, url)
 			continue
 		}
-		if !(pac && isShooPAC(url, pacURL)) {
+		if !(pac && isShooPAC(url)) {
 			before[p.name] = struct{ Mode, URL string }{mode, url}
 		}
 		if err := p.setPAC(pacURL); err != nil {
@@ -198,7 +198,7 @@ func enable(pacURL string, force bool) error {
 func disable(pacURL string) error {
 	before := readProxyBefore()
 	for _, p := range proxyPlaces() {
-		if _, url, pac := p.get(); !pac || !isShooPAC(url, pacURL) {
+		if _, url, pac := p.get(); !pac || !isShooPAC(url) {
 			continue
 		}
 		b := before[p.name]

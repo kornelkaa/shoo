@@ -2,7 +2,7 @@ package main
 
 // `shoo setup` and `shoo uninstall`: everything needed to turn shoo
 // on or off with one command, including a background service that keeps
-// the proxy running and starts it at login (macos_agent.go, linux_agent.go).
+// the proxy running and starts it at login (macos_agent.go, linux_agent.go, agent_windows.go).
 
 import (
 	"context"
@@ -11,10 +11,8 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
 
 	"shoo/internal/certs"
@@ -57,18 +55,6 @@ func proxyAnswers(pacURL string) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
-// notRunningElsewhere fails if a proxy that isn't the background service
-// (e.g. `shoo run` in a terminal) holds the address.
-func notRunningElsewhere(pacURL string) error {
-	for i := 0; i < 20 && !agentLoaded() && proxyAnswers(pacURL); i++ {
-		time.Sleep(250 * time.Millisecond) // the old service is shutting down
-	}
-	if !agentLoaded() && proxyAnswers(pacURL) {
-		return errors.New("shoo is already running in a Terminal window: stop it with Ctrl+C, then run `shoo setup` again")
-	}
-	return nil
-}
-
 // waitForProxy waits up to 10 seconds for the background service to answer.
 func waitForProxy(pacURL, logFile string) error {
 	for i := 0; i < 40; i++ {
@@ -84,9 +70,9 @@ func waitForProxy(pacURL, logFile string) error {
 // setup turns everything on. Unless yes is set (or there is no terminal to
 // answer in), it first asks what to set up. Safe to run again: finished
 // steps are skipped, and the background service is refreshed.
-func setup(dir, addr, pacURL string, yes bool) error {
-	if os.Geteuid() == 0 {
-		return errors.New("run `shoo setup` without sudo; it asks for your password when needed")
+func setup(dir, addr string, addrGiven, yes bool) error {
+	if isAdmin() {
+		return errors.New("run `shoo setup` " + notAdminHint)
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -108,6 +94,17 @@ func setup(dir, addr, pacURL string, yes bool) error {
 	if err := s.valid(); err != nil {
 		return err
 	}
+	// The proxy address is chosen once and then kept; -addr replaces it.
+	switch {
+	case addrGiven:
+		s.Addr = addr
+	case s.Addr == "":
+		if s.Addr, err = chooseAddr(); err != nil {
+			return err
+		}
+	}
+	addr = s.Addr
+	pacURL := pacURLFor(addr)
 	if err := saveSettings(dir, s); err != nil {
 		return err
 	}
@@ -211,8 +208,8 @@ func setup(dir, addr, pacURL string, yes bool) error {
 // uninstall turns everything off. It keeps going when a step fails and
 // reports what it couldn't undo.
 func uninstall(dir, addr, pacURL string, purge bool) error {
-	if os.Geteuid() == 0 {
-		return errors.New("run `shoo uninstall` without sudo; it asks for your password when needed")
+	if isAdmin() {
+		return errors.New("run `shoo uninstall` " + notAdminHint)
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -225,9 +222,9 @@ func uninstall(dir, addr, pacURL string, purge bool) error {
 		failed = append(failed, err.Error())
 	}
 
-	fmt.Println("Turning off the network settings and DNS service (may ask for your password)...")
-	if err := turnOffNetwork(exe, addr, pacURL); err != nil {
-		failed = append(failed, "network setting: run `"+disableHint+"`")
+	fmt.Println("Turning off the network settings and DNS service (may ask for permission)...")
+	if err := turnOffNetwork(exe, dir, addr, pacURL); err != nil {
+		failed = append(failed, "network setting: "+err.Error())
 	}
 
 	fmt.Println("Removing the certificate from the " + certStore + "...")
@@ -255,26 +252,4 @@ func uninstall(dir, addr, pacURL string, purge bool) error {
 		fmt.Printf("Your settings and lists are kept in %s (use -purge to delete them).\n", dir)
 	}
 	return nil
-}
-
-// ownedByRoot reports whether only an admin can change the file at path
-// (and the folder it is in).
-func ownedByRoot(path string) bool {
-	for _, p := range []string{path, filepath.Dir(path)} {
-		fi, err := os.Stat(p)
-		if err != nil {
-			return false
-		}
-		st, ok := fi.Sys().(*syscall.Stat_t)
-		if !ok || st.Uid != 0 || fi.Mode().Perm()&0o022 != 0 {
-			return false
-		}
-	}
-	return true
-}
-
-func sudoRun(args ...string) error {
-	sudo := exec.Command("sudo", args...)
-	sudo.Stdin, sudo.Stdout, sudo.Stderr = os.Stdin, os.Stdout, os.Stderr
-	return sudo.Run()
 }

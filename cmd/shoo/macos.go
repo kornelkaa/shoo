@@ -25,7 +25,6 @@ const (
 	trustPrompt  = "macOS will ask for your password"
 	stopNote     = "shoo is stopped until `shoo start` (or your next login, if it starts at login).\nMeanwhile YouTube shows ads. Ad domains on other sites stay blocked (DNS keeps running)."
 	certStore    = "keychain"
-	disableHint  = "sudo shoo disable"
 )
 
 const usageSteps = `  sudo shoo enable [-force] [-dns -data DIR]
@@ -165,7 +164,7 @@ func enable(pacURL string, force bool) error {
 		return err
 	}
 	for _, svc := range svcs {
-		if cur, on := autoProxy(svc); on && !isShooPAC(cur, pacURL) && !force {
+		if cur, on := autoProxy(svc); on && !isShooPAC(cur) && !force {
 			fmt.Printf("  %-24s skipped: already uses %s (use -force to replace)\n", svc, cur)
 			continue
 		}
@@ -190,7 +189,7 @@ func disable(pacURL string) error {
 		return err
 	}
 	for _, svc := range svcs {
-		if cur, on := autoProxy(svc); on && isShooPAC(cur, pacURL) {
+		if cur, on := autoProxy(svc); on && isShooPAC(cur) {
 			if err := run("networksetup", "-setautoproxystate", svc, "off"); err != nil {
 				return fmt.Errorf("%s: %w", svc, err)
 			}
@@ -213,9 +212,9 @@ func cmdEnable(dir, pacURL string, force, dnsOn bool) error {
 }
 
 // cmdDisable is `sudo shoo disable`: the proxy setting and DNS.
-func cmdDisable(_, pacURL string) error {
+func cmdDisable(dir, pacURL string) error {
 	err := disable(pacURL)
-	if dnsErr := disableDNS(); err == nil {
+	if dnsErr := disableDNS(dir); err == nil {
 		err = dnsErr
 	}
 	return err
@@ -254,9 +253,48 @@ func applyNetwork(exe, dir, addr, pacURL string, wantDNS bool) error {
 	return nil
 }
 
-// turnOffNetwork is uninstall's network step (asks for the password).
-func turnOffNetwork(exe, addr, _ string) error {
-	return sudoRun(exe, "disable", "-addr", addr)
+// turnOffNetwork is uninstall's network step.
+func turnOffNetwork(exe, dir, addr, pacURL string) error {
+	if err := sudoRun(exe, "disable", "-addr", addr); err != nil {
+		return errors.New("run `sudo shoo disable`")
+	}
+	// sudo remembers the password for a few minutes: this doesn't ask again.
+	if err := sudoRun(exe, "remove-program", "-data", dir); err != nil {
+		return fmt.Errorf("removing %s: %w", exe, err)
+	}
+	return nil
+}
+
+// removeProgram (root) deletes the shoo command install.sh put in place,
+// unless someone else on this Mac has shoo set up. A copy that isn't
+// root-owned (built from source) or belongs to Homebrew is left alone.
+func removeProgram(dir string, _ bool, _ int) error {
+	if os.Geteuid() != 0 {
+		return errors.New("needs admin rights: run `shoo uninstall`")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+		return err
+	}
+	if filepath.Base(exe) != "shoo" || strings.Contains(exe, "/Cellar/") || !ownedByRoot(exe) {
+		fmt.Printf("  %s wasn't installed by install.sh: left in place\n", exe)
+		return nil
+	}
+	homes, _ := filepath.Glob("/Users/*/Library/Application Support/shoo/" + certs.CertFile)
+	for _, ca := range homes {
+		if filepath.Clean(filepath.Dir(ca)) != filepath.Clean(dir) {
+			fmt.Println("  shoo stays installed: other people on this Mac use it")
+			return nil
+		}
+	}
+	if err := os.Remove(exe); err != nil {
+		return err
+	}
+	fmt.Printf("  removed %s\n", exe)
+	return nil
 }
 
 // networkStatus is the last part of `shoo status`: each network service's
@@ -266,17 +304,7 @@ func networkStatus(pacURL string, showDNS bool) {
 	svcs, _ := networkServices()
 	for _, svc := range svcs {
 		cur, on := autoProxy(svc)
-		var line string
-		switch {
-		case on && cur == pacURL:
-			line = "on"
-		case on && isShooPAC(cur, pacURL):
-			line = "on, but an older PAC address (run `shoo setup`)"
-		case on:
-			line = "not shoo (another PAC file is on: " + cur + ")"
-		default:
-			line = "off"
-		}
+		line := pacLine(cur, on, pacURL)
 		if usesShooDNS(svc) {
 			line += ", DNS shoo"
 		} else if showDNS {
